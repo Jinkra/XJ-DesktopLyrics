@@ -1,20 +1,19 @@
 # -*- coding: utf-8 -*-
-"""小金桌面歌词：读取 Windows SMTC 播放信息 + 网易云逐字歌词，胶囊卡片式桌面歌词。
+"""小金桌面歌词：跟随 QQ 音乐、网易云、酷狗等播放器的桌面歌词，逐字填色。
 设计借鉴 folia-desktop-lyric（MIT）：顶栏控制、主题配色、锁定穿透、记住状态、句间不闪空。"""
-import asyncio, ctypes, json, os, re, sys, threading, time, datetime as dt
-import requests
+import asyncio, ctypes, json, math, os, re, sys, threading, time, datetime as dt
 from PySide6.QtCore import Qt, QTimer, QPoint, QPointF, QRect, QRectF, QEasingCurve
 from PySide6.QtGui import (QPainter, QColor, QFont, QFontDatabase, QFontMetricsF, QLinearGradient,
                            QPainterPath, QPen, QTransform, QIcon, QPixmap, QAction, QActionGroup, QCursor)
 from PySide6.QtWidgets import QApplication, QWidget, QSystemTrayIcon, QMenu
 from settings import SettingsWindow, style_menu, icon_font
-import icons
+import icons, players
+from sources import fetch_lyrics
 from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as SMTC
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(HERE, "config.json")
 settings_win = None
-UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://music.163.com/"}
 
 # ---------------- 主题 ----------------
 THEMES = {
@@ -83,7 +82,7 @@ def resolve_fonts():  # 没装的字体退回雅黑（需在 QApplication 创建
 
 DEFAULT_CFG = dict(theme="aurora", size=34, offset=0.0, trans=True, locked=False, x=None, y=None,
                    over={}, width=960, radius=20, show_next=True, shadow=False, bold=True, only=False,
-                   dock="float", auto_dock=True)
+                   dock="float", auto_dock=True, player="auto")
 
 def load_cfg():
     try:
@@ -96,7 +95,11 @@ def save_cfg(cfg):
     with open(CFG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=1)
 
-# ---------------- 播放状态（后台线程轮询 SMTC） ----------------
+# ---------------- 播放状态（后台线程轮询） ----------------
+NEVER = dt.datetime(1601, 1, 1, tzinfo=dt.timezone.utc)  # 系统用它表示「从未上报进度」
+
+def norm(s): return re.sub(r"[\W_]+", "", (s or "").lower())
+
 class Player:
     GRACE, STOP_GRACE = 1.5, 5.0  # 会话消失 / 仅停止 多久后清空（QQ 音乐切歌时会停止约 2 秒）
 
@@ -104,54 +107,104 @@ class Player:
         self.title = self.artist = ""
         self.anchor = (0.0, time.time(), False)  # (进度, 本地时刻, 是否播放)，整体替换保证线程安全
         self.timeline = None; self.lost_at = None
-        self.session = None; self.loop = None
+        self.session = None; self.loop = None; self.hwnd = None
+        self.want = "auto"; self.source = None        # 指定的 / 当前跟随的播放器
+        self.local = False; self.loop_len = 0.0       # 是否自己计时；歌曲时长（用于单曲循环归零）
+        self.song_id = None; self.ne_log = None; self.titles = None
         if start:
             threading.Thread(target=lambda: asyncio.run(self._loop()), daemon=True).start()
 
     @property
     def playing(self): return self.anchor[2]
 
+    @property
+    def name(self): return players.PLAYERS[self.source][0] if self.source else ""
+
     async def _loop(self):
         self.loop = asyncio.get_running_loop()
+        self.ne_log, self.titles = players.NeteaseLog(), players.TitleWatcher()
         mgr = None
         while True:
             try:
                 if mgr is None: mgr = await SMTC.request_async()
-                # 只认 QQ 音乐，不跟随浏览器等其他播放器
-                s = next((x for x in mgr.get_sessions()
-                          if "qqmusic" in x.source_app_user_model_id.lower()), None)
-                status = int(s.get_playback_info().playback_status) if s else 0
-                if status in (0, 3):  # 无会话 / 已关闭 / 已停止
-                    self.lost(self.STOP_GRACE if status == 3 else self.GRACE)
-                else:
-                    p = await s.try_get_media_properties_async()
-                    t = s.get_timeline_properties()
-                    self.session = s
-                    self.sync(p.title, p.artist, status == 4, t.position.total_seconds(),
-                              t.last_updated_time, t.end_time.total_seconds())
+                await self._poll(mgr)
             except Exception as e:
-                print("smtc:", e)
+                print("player:", e)
                 mgr = None; self.lost()
             await asyncio.sleep(0.3)
+
+    async def _poll(self, mgr):
+        found, status = {}, {}
+        for x in mgr.get_sessions():
+            k = players.identify(x.source_app_user_model_id)
+            if not k: continue
+            st = int(x.get_playback_info().playback_status)
+            if k not in found or st == 4: found[k], status[k] = x, st
+        try: titled = {k: v for k, v in self.titles.poll().items() if k not in found}
+        except Exception as e: print("title:", e); titled = {}
+        log = self.ne_log
+        if "netease" in found or "netease" in titled:
+            log.poll()
+            if log.pid and not players.proc_name(int(log.pid)).startswith("cloudmusic"): log.reset()  # 异常退出留下的旧状态
+        if "netease" in titled and log.song: titled["netease"] = (*titled["netease"][:3], log.playing)
+        cands = {k: st == 4 for k, st in status.items()} | {k: v[3] for k, v in titled.items()}
+        key = players.choose(cands, self.source, self.want)
+        if key is None: return self.lost()
+        if key != self.source: self.source, self.timeline, self.song_id, self.lost_at = key, None, None, None
+        if key in titled:  # 没有系统媒体会话：窗口标题 + 自己计时
+            self.session = None; self.hwnd, title, artist, playing = titled[key]
+            if key == "netease" and log.song and (not log.name or norm(log.name) == norm(title)):
+                return self.exact(title, artist, playing, log.now(), log.song)
+            return self.sync(title, artist, playing, 0.0, NEVER, 0.0)
+        x = found[key]
+        if status[key] in (0, 3): return self.lost(self.STOP_GRACE if status[key] == 3 else self.GRACE)
+        p = await x.try_get_media_properties_async(); t = x.get_timeline_properties()
+        if not p.title: return self.lost()
+        self.session, self.hwnd = x, None; playing = status[key] == 4
+        if key == "netease":
+            # 日志里的歌和系统上报的是同一首才采用
+            if log.song and (not log.name or norm(log.name) == norm(p.title)):
+                return self.exact(p.title, p.artist, playing and log.playing, log.now(), log.song)
+        self.sync(p.title, p.artist, playing, t.position.total_seconds(), t.last_updated_time,
+                  t.end_time.total_seconds())
+
+    def exact(self, title, artist, playing, pos, song_id):
+        self.lost_at = None; self.timeline = None; self.local = False
+        self.song_id = song_id; self.anchor = (pos, time.time(), playing)
+        self.title, self.artist = title, artist
+
+    def shift(self, d):
+        """自己计时的播放器：只校准当前这首，换歌后自动恢复。"""
+        pos, stamp, playing = self.anchor
+        self.anchor = (max(0.0 if not playing else stamp - time.time(), pos + d), stamp, playing)
+
+    def restart(self): self.anchor = (0.0, time.time(), self.playing)
 
     def lost(self, grace=GRACE):
         now = time.time()
         self.anchor = (self.now(), now, False)  # 先冻结进度
         if self.lost_at is None: self.lost_at = now
         if now - self.lost_at >= grace:
-            self.title = self.artist = ""; self.session = None; self.timeline = None
+            self.title = self.artist = ""; self.session = self.hwnd = self.source = self.song_id = None
+            self.timeline = None; self.local = False
             self.anchor = (0.0, now, False)
 
     def sync(self, title, artist, playing, pos, updated, end):
         """只有播放器上报了新进度才采用它，否则本地计时：暂停时冻结，恢复时接着走。"""
-        self.lost_at = None
+        self.lost_at = None; self.song_id = None
         cur, now = self.now(), time.time()
         age = (dt.datetime.now(dt.timezone.utc) - updated).total_seconds()
         if updated.year < 2000 or age < 0: age = 0.0
         new_song = (title, artist) != (self.title, self.artist)
-        if (pos, updated) != self.timeline:
+        self.local = updated.year < 2000 and pos == 0 and end == 0  # 播放器不上报进度
+        if new_song: self.loop_len = 0.0
+        if self.local:
+            if new_song: cur = 0.0
+            elif playing and self.loop_len > 10 and cur > self.loop_len + 1: cur -= self.loop_len  # 单曲循环
+        elif (pos, updated) != self.timeline:
             cur = pos + (age if playing else 0)
             if end > 0: cur = min(cur, end)
+            if new_song and self.title and self.timeline and pos > 3: cur = 0.0  # 刚切歌时上报的还是上一首的进度
         elif new_song and not (pos < 3 and age < 3):
             cur = 0.0  # 歌名先变、进度还没上报
         self.timeline = (pos, updated)
@@ -169,77 +222,6 @@ class Player:
               "next": s.try_skip_next_async}[what]
         async def run(): await fn()
         asyncio.run_coroutine_threadsafe(run(), self.loop)
-
-# ---------------- 歌词获取与解析 ----------------
-CREDIT = re.compile(r"^[^:：]{1,14}\s*[:：]")
-
-def parse_lrc(text):
-    out = []
-    for line in (text or "").splitlines():
-        tags = re.findall(r"\[(\d+):(\d+(?:\.\d+)?)\]", line)
-        words = re.sub(r"\[[^\]]*\]", "", line).replace("\u200b", "").replace("\xa0", " ").strip()
-        for m, s in tags:
-            out.append((round(int(m) * 60 + float(s), 2), words))
-    out.sort()
-    return out
-
-def parse_yrc(text):
-    """网易云逐字歌词：[行起点ms,时长](字起点ms,时长,0)字..."""
-    out = []
-    for line in (text or "").splitlines():
-        m = re.match(r"^\[(\d+),(\d+)\](.*)", line)
-        if not m: continue
-        words = [(int(a) / 1000, int(b) / 1000, w)
-                 for a, b, w in re.findall(r"\((\d+),(\d+),\d+\)([^(]*)", m.group(3))]
-        out.append(dict(t=int(m.group(1)) / 1000, end=(int(m.group(1)) + int(m.group(2))) / 1000,
-                        text="".join(w for *_, w in words).strip(), words=words))
-    return out
-
-def build_lines(lrc, yrc, tlrc):
-    trans = {round(t, 1): w for t, w in parse_lrc(tlrc) if w}
-    lines = parse_yrc(yrc)
-    if not lines:
-        lines = [dict(t=t, end=None, text=w, words=None) for t, w in parse_lrc(lrc)]
-    lines = [l for l in lines if l["text"] and not CREDIT.match(l["text"])]
-    lrc_lines = parse_lrc(lrc)
-    for l in lines:  # 翻译按时间就近匹配
-        best = min(lrc_lines, key=lambda x: abs(x[0] - l["t"]), default=None)
-        l["trans"] = trans.get(round(best[0], 1), "") if best and abs(best[0] - l["t"]) < 1.5 else ""
-    for i, l in enumerate(lines):
-        nxt = lines[i + 1]["t"] if i + 1 < len(lines) else None
-        if l["end"] is None:
-            l["end"] = nxt if nxt else l["t"] + 5
-    return lines or None
-
-def norm(s):
-    return re.sub(r"[\s\(\)（）\[\]【】\-—_·,，.。!！?？'\"]", "", (s or "").lower())
-
-def fetch_lyrics(title, artist):
-    q = f"{title} {artist}".strip()
-    try:  # 网易云（带逐字 yrc）
-        r = requests.get("https://music.163.com/api/search/get",
-                         params={"s": q, "type": 1, "limit": 8}, headers=UA, timeout=6).json()
-        songs = r.get("result", {}).get("songs", [])
-        songs.sort(key=lambda s: (norm(s["name"]) != norm(title),
-                                  not any(norm(a["name"]) in norm(artist) for a in s.get("artists", []))))
-        for song in songs[:4]:
-            d = requests.get("https://music.163.com/api/song/lyric/v1",
-                             params={"id": song["id"], "lv": 1, "tv": 1, "yv": 1},
-                             headers=UA, timeout=6).json()
-            lines = build_lines(d.get("lrc", {}).get("lyric"), d.get("yrc", {}).get("lyric"),
-                                d.get("tlyric", {}).get("lyric"))
-            if lines:
-                return lines
-    except Exception as e:
-        print("163:", e)
-    try:  # lrclib 兜底
-        for it in requests.get("https://lrclib.net/api/search", params={"q": q}, timeout=6).json():
-            lines = build_lines(it.get("syncedLyrics"), None, None)
-            if lines:
-                return lines
-    except Exception as e:
-        print("lrclib:", e)
-    return None
 
 # ---------------- Win32 鼠标穿透（不重建窗口、不闪） ----------------
 GWL_EXSTYLE, WS_EX_TRANSPARENT, WS_EX_LAYERED = -20, 0x20, 0x80000
@@ -333,15 +315,15 @@ class LyricWindow(QWidget):
 
     def __init__(self, player, cfg):
         super().__init__()
-        self.player, self.cfg = player, cfg
+        self.player, self.cfg = player, cfg; player.want = cfg["player"]
         resolve_fonts()
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setMouseTracking(True)
-        self.lines, self.key, self.idx = None, None, -1
+        self.lines, self.key, self.idx, self.song_id = None, None, -1, None
         self.anim_start = 0.0; self.hover = False; self.drag = None; self.peek = False
         self.btn_hover = None; self.buttons = {}
-        self.morph = None; self.ghost = Ghost(self); self.press = (1.0, 1.0, 0.0); self.grab_off = 0
+        self.flash_until = 0.0; self.morph = None; self.ghost = Ghost(self); self.press = (1.0, 1.0, 0.0); self.grab_off = 0
         self.text_rects = []; self.hover_until = 0.0; self.through = None
         self.ease = QEasingCurve(QEasingCurve.OutCubic)
         self.relayout()
@@ -480,12 +462,37 @@ class LyricWindow(QWidget):
         else: self.snap(c, g)
         self.save_pos()
 
+    def locate(self):
+        """找回歌词：显示出来、恢复悬浮，放到设置窗口下方（没开设置窗口则放到鼠标所在屏幕）。"""
+        sw = settings_win if settings_win and settings_win.isVisible() and not settings_win.isMinimized() else None
+        self.drag = None
+        at = sw.frameGeometry().center() if sw else QCursor.pos()
+        g = (QApplication.screenAt(at) or QApplication.primaryScreen()).availableGeometry()
+        self.begin_morph(); self.cfg["dock"] = "float"; self.relayout(g.center())
+        w, h, gap = self.width(), self.height(), 10
+        if sw:
+            f = sw.frameGeometry(); lack = f.bottom() + 1 + gap + h - (g.bottom() + 1)
+            if lack > 0 and not sw.isMaximized():  # 下方放不下，设置窗口往上让
+                up = min(lack, max(0, f.top() - g.top())); sw.move(sw.x(), sw.y() - up)
+                if lack > up:  # 窗口被拉得太高，再缩短一些
+                    sw.resize(sw.width(), max(sw.minimumHeight(), sw.height() - (lack - up)))
+                f = sw.frameGeometry()
+            x, y = f.center().x() - (w - 1) // 2, f.bottom() + 1 + gap
+        else:
+            x, y = g.center().x() - (w - 1) // 2, g.bottom() + 1 - h - 60
+        x = max(g.left(), min(x, g.right() + 1 - w)); y = max(g.top(), min(y, g.bottom() + 1 - h))
+        self.move(x, y); self.flash_until = time.time() + 2.4
+        self.show(); self.run_morph(); force_topmost(int(self.winId())); self.save_pos()
+        if settings_win: settings_win.load()
+
     def save_pos(self):
         self.cfg["x"], self.cfg["y"] = self.x(), self.y(); save_cfg(self.cfg)
 
     def guard(self):
         """定时抢回最顶层；停靠时跟随分辨率/任务栏变化。自己的菜单弹出时不抢，免得盖住菜单。"""
         if not self.isVisible(): return
+        if self.drag is None and QApplication.screenAt(self.geometry().center()) is None:
+            self.locate()  # 中心不在任何屏幕上（拔掉显示器、改分辨率等）
         if self.drag is None and self.dock != "float":
             c = self.geometry().center(); self.relayout(c); self.snap(c)
         if QApplication.activePopupWidget() is None:
@@ -497,11 +504,14 @@ class LyricWindow(QWidget):
     # ---- 每帧 ----
     def tick(self):
         key = (self.player.title, self.player.artist)
-        if not key[0]:  # QQ 音乐已关闭：清空歌词
+        if not key[0]:  # 播放器已关闭：清空歌词
             self.key, self.lines, self.idx = None, None, -1
         elif key != self.key:
-            self.key, self.lines, self.idx = key, "loading", -1
-            threading.Thread(target=self._load, args=(key,), daemon=True).start()
+            self.key, self.lines, self.idx, self.song_id = key, "loading", -1, self.player.song_id
+            threading.Thread(target=self._load, args=(key, self.song_id), daemon=True).start()
+        elif self.player.song_id and self.player.song_id != self.song_id:  # 歌曲 ID 比歌名晚到：静默换成准确的歌词
+            self.song_id = self.player.song_id
+            threading.Thread(target=self._load, args=(key, self.song_id), daemon=True).start()
         if isinstance(self.lines, list):
             now = self.now()
             i = -1
@@ -535,7 +545,9 @@ class LyricWindow(QWidget):
     def button_rects(self):
         """顶栏按钮位置：工具栏总在远离屏幕边的一侧。"""
         r = QRectF(self.rect()).adjusted(8, 8, -8, -8); out = {}
-        mid, tail = ("prev", "toggle", "next"), ("theme", "settings", "lock", "close")
+        # 没有系统媒体会话时无法遥控播放器，不显示播放按钮
+        mid = ("prev", "toggle", "next") if self.player.session or not self.player.title else ()
+        tail = ("theme", "settings", "lock", "close")
         if self.vertical:
             x = r.right() - 34 if self.dock == "left" else r.left() + 6
             for i, k in enumerate(mid): out[k] = QRectF(x, r.center().y() + (i - 1) * 40 - 12, 28, 24)
@@ -558,10 +570,10 @@ class LyricWindow(QWidget):
     def now(self):
         return self.player.now() + self.cfg["offset"] + 0.1
 
-    def _load(self, key):
-        res = fetch_lyrics(*key)
-        if key == self.key:
-            self.lines = res or "none"
+    def _load(self, key, song_id):
+        res = fetch_lyrics(*key, song_id)
+        if key == self.key and song_id == self.song_id:
+            self.lines = res or "none"; self.player.loop_len = getattr(res, "duration", 0.0)
 
     def line(self, i):
         if isinstance(self.lines, list) and 0 <= i < len(self.lines):
@@ -575,6 +587,11 @@ class LyricWindow(QWidget):
         if z != 1.0:
             c = QRectF(self.rect()).center(); p.translate(c); p.scale(z, z); p.translate(-c)
         self.paint_content(p)
+        left = self.flash_until - time.time()
+        if left > 0:  # 找回时的金色边框，闪两下后淡出
+            a = min(1.0, left / 0.5) * (0.65 + 0.35 * math.cos((2.4 - left) * 2 * math.pi / 0.8))
+            p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor(221, 184, 113, int(255 * a)), 2.5))
+            rad = self.cfg["radius"]; p.drawRoundedRect(QRectF(self.rect()).adjusted(8, 8, -8, -8), rad, rad)
 
     def bar_visible(self):
         return not self.cfg["only"] and self.hover and (not self.cfg["locked"] or self.peek)
@@ -611,7 +628,7 @@ class LyricWindow(QWidget):
         if show_bar:
             self.draw_bar(p, r)
 
-        if only and not self.player.title: return  # 仅歌词模式下没有音乐就什么都不显示
+        if only and not self.player.title and time.time() > self.flash_until: return  # 仅歌词模式下没有音乐就什么都不显示
         cy = s * 0.85  # 层叠方向偏移，由 cross() 换算成坐标
         title = f"{self.player.title} - {self.player.artist}" if self.player.title else "等待播放…"
         if not isinstance(self.lines, list):
@@ -648,7 +665,7 @@ class LyricWindow(QWidget):
         th = self.theme
         dark = sum(th["bg"]) < 384 or th["alpha"] == 0
         fg = QColor(255, 255, 255, 200) if dark else QColor(*th["trans"], 230)
-        self.buttons = self.button_rects(); b0 = self.buttons["prev"]
+        self.buttons = self.button_rects(); b0 = self.buttons.get("prev") or self.buttons["theme"]
         f = QFont(th["font"]); f.setPixelSize(13); p.setFont(f); p.setPen(fg)
         title = f"{self.player.title} - {self.player.artist}" if self.player.title else ""
         room = max(0, (b0.top() if self.vertical else b0.left()) - r.left() - 30)
@@ -664,6 +681,7 @@ class LyricWindow(QWidget):
                  ("lock", "\uE72E" if self.cfg["locked"] else "\uE785"), ("close", "\uE8BB")]
         p.setFont(icon_font(14))
         for k, ch in icons + right:
+            if k not in self.buttons: continue
             br = self.buttons[k]
             a = 46 if self.btn_hover == k else 24 if k == "toggle" else 0  # 播放键常驻圆底
             if a:
@@ -809,7 +827,14 @@ class LyricWindow(QWidget):
         else: self.snap(c, g)
         if settings_win: settings_win.load()
 
+    def set_player(self, k):
+        self.cfg["player"] = self.player.want = k; save_cfg(self.cfg)
+
     def nudge(self, d):
+        if self.player.local and self.player.title:  # 自己计时的播放器只校准这一首
+            self.player.shift(d)
+            tray.showMessage("歌词校准", f"这首歌{'提前' if d > 0 else '延后'} {abs(d):.1f} 秒", QSystemTrayIcon.NoIcon, 1200)
+            return
         self.cfg["offset"] = round(self.cfg["offset"] + d, 2); save_cfg(self.cfg)
         if settings_win: settings_win.load()
         tray.showMessage("歌词偏移", f"当前偏移 {self.cfg['offset']:+.1f} 秒", QSystemTrayIcon.NoIcon, 1200)
@@ -831,9 +856,11 @@ def build_menu(w, cfg):
     prev = menu.addAction("上一首", lambda: w.player.control("prev"))
     nxt = menu.addAction("下一首", lambda: w.player.control("next"))
     menu.addSeparator()
-    vis = menu.addAction("隐藏歌词", lambda: w.setVisible(not w.isVisible()))
+    hide = menu.addAction("隐藏歌词", w.hide)
+    back = menu.addAction("恢复歌词", w.show)
     def check(text, fn):
         a = QAction(text, menu, checkable=True); a.triggered.connect(fn); menu.addAction(a); return a
+    menu.addAction("找回歌词", w.locate)
     lock_act = check("锁定歌词", w.set_locked)
     only_act = check("仅显示歌词", w.set_only)
     def set_trans(on):
@@ -847,17 +874,22 @@ def build_menu(w, cfg):
         a.triggered.connect(lambda _=False, k=k: w.set_theme(k)); theme_group.addAction(a); tm.addAction(a)
     om = menu.addMenu("歌词偏移"); style_menu(om)
     om.addAction("提前 0.5 秒", lambda: w.nudge(+0.5)); om.addAction("延后 0.5 秒", lambda: w.nudge(-0.5))
-    om.addAction("重置", lambda: w.nudge(-cfg["offset"]))
+    def reset_offset():
+        cfg["offset"] = 0.0; save_cfg(cfg)
+        if settings_win: settings_win.load()
+    om.addAction("重置", reset_offset)
+    om.addSeparator(); again = om.addAction("从头计时", w.player.restart)
     menu.addAction("设置", lambda: open_settings())
     menu.addSeparator(); menu.addAction("退出", QApplication.quit)
 
     def refresh():
         pl = w.player; has = bool(pl.title)
-        name = f"{pl.title} - {pl.artist}" if has else "QQ 音乐未在播放"
+        name = f"{pl.title} - {pl.artist}" if has else "没有正在播放的歌曲"
         song.setText(QFontMetricsF(menu.font()).elidedText(name, Qt.ElideRight, 220).replace("&", "&&"))
         play.setText("暂停" if pl.playing else "播放")
-        for a in (play, prev, nxt): a.setEnabled(has)
-        vis.setText("隐藏歌词" if w.isVisible() else "显示歌词")
+        for a in (play, prev, nxt): a.setVisible(pl.session is not None or not has); a.setEnabled(pl.session is not None)
+        hide.setEnabled(w.isVisible()); back.setEnabled(not w.isVisible())
+        again.setEnabled(has and pl.local)
         lock_act.setChecked(cfg["locked"]); only_act.setChecked(cfg["only"]); tr.setChecked(cfg["trans"])
         for a in theme_group.actions(): a.setChecked(a.data() == cfg["theme"])
     menu.aboutToShow.connect(refresh); refresh()
@@ -883,8 +915,7 @@ if __name__ == "__main__":
     menu = build_menu(window, cfg)
     on_icon, idle_icon = icons.icon(), icons.icon(idle=True)
     tray = QSystemTrayIcon(idle_icon); tray.setContextMenu(menu)
-    tray.activated.connect(
-        lambda r: window.setVisible(not window.isVisible()) if r == QSystemTrayIcon.Trigger else None)
+    tray.activated.connect(lambda r: open_settings() if r in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick) else None)
     tray_state = [None]
     def sync_tray():  # 播放时金色，暂停或未播放时灰色；提示显示当前歌曲
         pl = window.player; st = (pl.playing, pl.title)

@@ -7,7 +7,7 @@ from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetricsF, QPainter
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QSlider,
                                QDoubleSpinBox, QFontComboBox, QColorDialog, QFrame, QButtonGroup,
                                QAbstractButton, QAbstractSpinBox, QStackedWidget, QScrollArea, QSizePolicy)
-import icons
+import icons, players
 
 BG, SIDE, CARD = "#141416", "#0E0E10", "#1C1C1F"
 TEXT, SUB, GOLD = "#F1EEE8", "#8F8C86", "#DDB871"
@@ -302,6 +302,18 @@ class DockPicker(QWidget):
     def set(self, k): self.btns[k].setChecked(True)
 
 
+class Chip(QAbstractButton):
+    def __init__(self, text):
+        super().__init__(); self.setText(text); self.setCheckable(True); self.setFixedHeight(40)
+        self.setCursor(Qt.PointingHandCursor); self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def paintEvent(self, _):
+        p, on = painter(self), self.isChecked(); r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        p.setPen(QPen(QColor(GOLD if on else "#55555B" if self.underMouse() else "#34343A"), 1.5 if on else 1))
+        p.setBrush(QColor("#2E291F" if on else "#26262A")); p.drawRoundedRect(r, 8, 8)
+        p.setPen(QColor(TEXT if on else "#B9B6B0")); p.drawText(r, Qt.AlignCenter, self.text())
+
+
 # ---------------- 窗口 ----------------
 class SettingsWindow(QWidget):
     def __init__(self, lyric_win, themes, save):
@@ -328,13 +340,16 @@ class SettingsWindow(QWidget):
         for i, (glyph, name, page) in enumerate((
                 ("\uE790", "主题", self.page_theme), ("\uE771", "背景与外形", self.page_look),
                 ("\uE8D2", "文字与颜色", self.page_text), ("\uE8D6", "歌词", self.page_lyric),
-                ("\uE7F4", "位置与锁定", self.page_place))):
+                ("\uE7F4", "位置与锁定", self.page_place), ("\uE7F6", "播放器", self.page_player))):
             b = NavButton(glyph, name); grp.addButton(b); sv.addWidget(b); self.nav.append(b)
             b.clicked.connect(lambda _=False, i=i: self.go(i))
             sc = QScrollArea(); sc.setWidgetResizable(True); sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
             sc.setFrameShape(QFrame.NoFrame); sc.setWidget(page()); sc.viewport().setAutoFillBackground(False)
             self.stack.addWidget(sc)
         sv.addStretch()
+        find = QPushButton("找回歌词"); find.setObjectName("ghost"); find.setCursor(Qt.PointingHandCursor)
+        find.setToolTip("显示歌词，并移到这个窗口下方"); find.clicked.connect(lambda: self.w.locate())
+        self.btn_find = find; sv.addWidget(find); sv.addSpacing(12)
         self.song = label("", "song"); self.song.setContentsMargins(8, 0, 0, 0); sv.addWidget(self.song)
         self.tm = QTimer(self); self.tm.timeout.connect(self.show_song); self.tm.start(700)
         self.go(0)
@@ -345,8 +360,12 @@ class SettingsWindow(QWidget):
     def show_song(self):
         if not self.isVisible(): return
         pl = self.w.player; f = QFontMetricsF(self.song.font())
-        state = "正在播放" if pl.playing else "已暂停"
-        self.song.setText(f"{state}\n{f.elidedText(pl.title, Qt.ElideRight, 160)}" if pl.title else "等待 QQ 音乐播放")
+        state = f"{pl.name} · {'播放中' if pl.playing else '已暂停'}" if pl.name else "播放中" if pl.playing else "已暂停"
+        self.now_player.setText(
+            "还没有检测到播放器。打开播放器放一首歌试试。" if not pl.name else
+            f"正在跟随{pl.name}。它不提供播放进度，由本软件计时：换歌时自动归零，拖动进度条后请用右键菜单的「歌词偏移」校准。" if pl.local else
+            f"正在跟随{pl.name}，进度与播放器同步。")
+        self.song.setText(f"{state}\n{f.elidedText(pl.title, Qt.ElideRight, 160)}" if pl.title else "等待播放")
 
     def showEvent(self, e):
         self.show_song()
@@ -443,6 +462,18 @@ class SettingsWindow(QWidget):
         return self.page("同步", self.card(("歌词偏移", "正数提前，负数延后", self.sp_off)),
                          "显示", self.card(("翻译", "外文歌有翻译时显示", self.ck_trans), ("下一句", "", self.ck_next)))
 
+    def page_player(self):
+        box = QWidget(); g = QGridLayout(box); g.setContentsMargins(16, 16, 16, 16); g.setSpacing(8)
+        self.pl_btns = {}; grp = QButtonGroup(self)
+        for n, (k, name) in enumerate([("auto", "自动")] + [(k, v[0]) for k, v in players.PLAYERS.items()]):
+            b = Chip(name); grp.addButton(b); g.addWidget(b, n // 4, n % 4); self.pl_btns[k] = b
+            b.clicked.connect(lambda _=False, k=k: self.w.set_player(k))
+        self.now_player = label("", "sub"); self.now_player.setWordWrap(True)
+        return self.page(
+            "跟随哪个播放器", self.card(box), self.now_player,
+            "说明", self.card(("自动", "跟随正在播放的那个。浏览器和视频软件不会被识别", []),
+                            ("QQ 音乐、酷狗音乐没反应", "在播放器的设置里开启「系统播放控件」或「系统媒体传输控件」", [])))
+
     def page_place(self):
         self.dock = DockPicker(); self.dock.picked.connect(lambda k: self.w.set_dock(k))
         self.ck_auto = Switch(lambda on: self.apply("auto_dock", on))
@@ -468,5 +499,6 @@ class SettingsWindow(QWidget):
             self.sp_off.sp.setValue(cfg["offset"]); self.ck_trans.setChecked(cfg["trans"])
             self.ck_next.setChecked(cfg["show_next"]); self.dock.set(cfg["dock"])
             self.ck_auto.setChecked(cfg["auto_dock"]); self.ck_lock.setChecked(cfg["locked"])
+            self.pl_btns.get(cfg["player"], self.pl_btns["auto"]).setChecked(True)
         finally:
             self.loading = False
