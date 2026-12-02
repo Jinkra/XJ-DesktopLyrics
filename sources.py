@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
-"""小金桌面歌词 - 在线歌词：网易云、酷狗（都带逐字和翻译）、LRCLIB。"""
-import base64, json, re, zlib
+"""小金桌面歌词 - 在线歌词：QQ 音乐、网易云、酷狗（都带逐字和翻译）、LRCLIB。"""
+import base64, json, re, time, zlib
 from difflib import SequenceMatcher
 import requests
+import qrc
 
 UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://music.163.com/"}
-CREDIT = re.compile(r"^[^:：]{1,14}\s*[:：]|^[【（(]?\s*未经.*(许可|授权)")
+NOTICE = re.compile(r"未经.*(许可|授权)|^[【\[（(].*(授权|版权|翻唱|著作权).*[】\])）]$")
+ROLE = re.compile(r"词|曲|编|唱|制作|监制|混音|母带|录音|和声|吉他|贝斯|鼓|键盘|钢琴|弦乐|出品|发行|企划|统筹|策划|推广|版权|公司|工作室|"
+                  r"\b(?:OP|SP|lyric|compos|arrang|produc|mix|master|record|vocal|guitar|bass|drum|piano|string|publish|engineer)", re.I)
+SINGER = re.compile(r"^(?:男|女|合|童|众|齐|男声|女声|旁白|独白)$|[说道问讲喊答叫]$")  # 「男：」「他说：」是歌词，不是署名
 
 
 class Lyrics(list):
@@ -60,12 +64,25 @@ def parse_krc(text):
 
 
 def finish(lines):
-    """去掉署名行，补上结束时间。"""
-    lines = [l for l in lines if l["text"] and not CREDIT.match(l["text"])]
+    """去掉空行，补上结束时间。"""
+    lines = [l for l in lines if l["text"]]
     for i, l in enumerate(lines):
         l.setdefault("trans", "")
         if l["end"] is None: l["end"] = lines[i + 1]["t"] if i + 1 < len(lines) else l["t"] + 5
     return Lyrics(lines) or None
+
+
+def clean(lines, title, artist):
+    """去掉版权声明，以及开头和结尾连续的歌名、制作信息；中间的歌词一句不动。"""
+    def extra(l):
+        t = l["text"]; n = norm(t); m = re.match(r"^([^:：]{1,40}?)\s*[:：]", t)
+        if base(title) and base(title) in n and (n == norm(title) or any(p in n for p in people(artist))): return True  # 歌名 - 歌手
+        return bool(m) and not SINGER.search(m.group(1).strip()) and (len(m.group(1)) <= 14 or bool(ROLE.search(m.group(1))))
+    keep = [l for l in lines if not NOTICE.search(l["text"])]; a, b = 0, len(keep)
+    while a < b and extra(keep[a]): a += 1
+    while b > a and extra(keep[b - 1]) and ROLE.search(keep[b - 1]["text"]): b -= 1
+    lines[:] = keep[a:b]
+    return lines or None
 
 
 def build_lines(lrc, yrc, tlrc):
@@ -135,40 +152,104 @@ def lrclib_search(q):
             for s in get("https://lrclib.net/api/search", q=q) if s.get("syncedLyrics")]
 
 
-SOURCES = (("网易云音乐", ne_search, ne_lyric), ("酷狗音乐", kg_search, kg_lyric),
-           ("LRCLIB", lrclib_search, lambda lrc: build_lines(lrc, None, None)))
+# QQ 音乐：两个搜索入口互为备用，前者信息全但偶尔拒绝访问
+QQ_HEAD = {"User-Agent": "Mozilla/5.0", "Referer": "https://y.qq.com/"}
 
 
-def fetch_lyrics(title, artist, netease_id=None):
-    """已知网易云歌曲 ID 时直接取词；否则按歌名歌手逐个来源查找，先要准确匹配，再接受只有歌名相同的。"""
-    if netease_id:
+def qq_call(module, method, param):
+    r = requests.post("https://u.y.qq.com/cgi-bin/musicu.fcg", headers=QQ_HEAD, timeout=6, json={
+        "comm": {"ct": "19", "cv": "1859", "uin": "0"}, "req": {"module": module, "method": method, "param": param}})
+    return r.json()["req"].get("data") or {}
+
+
+def qq_search(q):
+    for wait in (0, 0.7):  # 偶尔会拒绝访问，稍等再试一次
+        time.sleep(wait)
         try:
-            got = ne_lyric(netease_id)
+            d = qq_call("music.search.SearchCgiService", "DoSearchForQQMusicDesktop",
+                        {"query": q, "num_per_page": 10, "page_num": 1, "search_type": 0})
+            hits = [(x.get("title") or x["name"], "/".join(a["name"] for a in x["singer"]), x.get("interval", 0), (x["id"], x["mid"]),
+                     x.get("album", {}).get("name", "")) for x in d["body"]["song"]["list"]]
+            if hits: return hits
+        except (KeyError, TypeError, ValueError, requests.RequestException): pass
+    out = []
+    for key in dict.fromkeys((q, re.sub(r"[(（].*?[)）]", " ", q).strip())):
+        d = requests.get("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg", params={"key": key, "format": "json"},
+                         headers=QQ_HEAD, timeout=6).json()
+        out += [(x["name"], x["singer"], 0, (int(x["id"]), x["mid"])) for x in ((d.get("data") or {}).get("song") or {}).get("itemlist", [])]
+    return out
+
+
+def parse_qrc(text):
+    """QQ 音乐逐字：[行起点ms,时长]字(字起点ms,时长)字(...)..."""
+    out = []
+    for line in text.splitlines():
+        m = re.match(r"^\[(\d+),(\d+)\](.*)", line)
+        if not m: continue
+        t, d = int(m.group(1)) / 1000, int(m.group(2)) / 1000
+        words = [(int(a) / 1000, int(b) / 1000, w) for w, a, b in re.findall(r"(.*?)\((\d+),(\d+)\)", m.group(3))]
+        out.append(dict(t=t, end=t + d, text="".join(w for *_, w in words).strip(), words=words))
+    return out
+
+
+def qq_lyric(ref):
+    d = qq_call("music.musichallSong.PlayLyricInfo", "GetPlayLyricInfo", {
+        "songID": ref[0], "songMID": ref[1], "crypt": 1, "lrc_t": 0, "qrc": 1, "qrc_t": 0, "roma": 0, "roma_t": 0,
+        "trans": 1, "trans_t": 0, "type": 0, "ct": 19, "cv": 1859})
+    text, trans = qrc.decode(d.get("lyric")), qrc.decode(d.get("trans"))
+    lines = parse_qrc(text) or [dict(t=t, end=None, text=w, words=None) for t, w in parse_lrc(text)]
+    tr = [(t, w) for t, w in parse_lrc(trans) if w and w != "//"]
+    for l in lines:
+        best = min(tr, key=lambda x: abs(x[0] - l["t"]), default=None)
+        l["trans"] = best[1] if best and abs(best[0] - l["t"]) < 0.8 else ""
+    return finish(lines)
+
+
+SOURCES = {"netease": ("网易云音乐", ne_search, ne_lyric), "qq": ("QQ 音乐", qq_search, qq_lyric),
+           "kugou": ("酷狗音乐", kg_search, kg_lyric),
+           "lrclib": ("LRCLIB", lrclib_search, lambda lrc: build_lines(lrc, None, None))}
+
+
+def order(prefer):
+    """听谁的先用谁的歌词；其他播放器按默认顺序。"""
+    first = prefer if prefer in SOURCES else "kugou" if prefer == "kuwo" else "qq"
+    return [first] + [k for k in ("qq", "netease", "kugou", "lrclib") if k != first]
+
+
+def fetch_lyrics(title, artist, netease_id=None, prefer=None, album=""):
+    """prefer 为正在使用的播放器或指定的来源。逐个来源查找，先要准确匹配，再接受只有歌名相同的。
+    网易云播放时已知歌曲 ID，直接取词。"""
+    seq = order(prefer)
+    if netease_id and seq[0] == "netease":
+        try:
+            got = ne_lyric(netease_id); got = got and clean(got, title, artist)
             if got: got.source = "网易云音乐"; return got
         except Exception as e: print("163 id:", e)
-    q, spare = " ".join([title, *re.split(r"[、/&,;]", artist or "")[:1]]).strip(), []
-    for name, search, load in SOURCES:
-        try:
-            hits = [(score(title, artist, t, a), -i, d, ref) for i, (t, a, d, ref) in enumerate(search(q))]
-        except Exception as e:
-            print(name, e); continue
-        hits.sort(key=lambda h: h[:2], reverse=True)
-        spare += [(name, load, d, ref) for s, _, d, ref in hits if s == 1][:1]
-        for s, _, d, ref in [h for h in hits if h[0] >= 2][:3]:
-            got = attempt(name, load, d, ref, title)
-            if got: return got
+    who = re.sub(r"[(（].*?[)）]", "", re.split(r"[、/&,;]", artist or "")[0]).strip()  # 歌手名里的括号会让搜索落空
+    asks, spare = list(dict.fromkeys([f"{title} {who}".strip(), title])), []
+    for name, search, load in (SOURCES[k] for k in seq):
+        for q in asks:  # 先搜「歌名 歌手」，没有准确匹配再只搜歌名
+            try:
+                hits = [(score(title, artist, t, a), bool(album and more and norm(more[0]) == norm(album)), -i, d, ref)
+                        for i, (t, a, d, ref, *more) in enumerate(search(q))]
+            except Exception as e:
+                print(name, e); continue
+            hits.sort(key=lambda h: h[:3], reverse=True)  # 同名歌曲有多个版本时，专辑相同的优先
+            spare += [(name, load, h[3], h[4]) for h in hits if h[0] == 1][:1]
+            for h in [h for h in hits if h[0] >= 2][:3]:
+                got = attempt(name, load, h[3], h[4], title, artist)
+                if got: return got
+            if any(h[0] == 3 for h in hits): break  # 找到了这首歌，只是没有歌词
     for item in spare:
-        got = attempt(*item, title)
+        got = attempt(*item, title, artist)
         if got: return got
     return None
 
 
-def attempt(name, load, duration, ref, title):
+def attempt(name, load, duration, ref, title, artist):
     try: got = load(ref)
     except Exception as e:
         print(name, e); return None
-    if not got: return None
-    if len(got) > 1 and " - " in got[0]["text"] and base(title) and base(title) in norm(got[0]["text"]):
-        del got[0]  # 酷狗首行常是「歌名 - 歌手」
-    got.duration, got.source = duration, name
-    return got
+    got = got and clean(got, title, artist)
+    if got: got.duration, got.source = duration, name
+    return got or None

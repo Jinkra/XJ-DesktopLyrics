@@ -8,7 +8,9 @@ from PySide6.QtGui import (QPainter, QColor, QFont, QFontDatabase, QFontMetricsF
                            QPainterPath, QPen, QTransform, QIcon, QPixmap, QAction, QActionGroup, QCursor)
 from PySide6.QtWidgets import QApplication, QWidget, QSystemTrayIcon, QMenu
 from settings import SettingsWindow, style_menu, icon_font
-import adapt, icons, players
+import adapt, icons, players, update, watch
+from collections import deque
+from glyphs import Kit, REF, pages, tokens
 from sources import fetch_lyrics
 from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as SMTC
 
@@ -82,13 +84,20 @@ def resolve_fonts():  # 没装的字体退回雅黑（需在 QApplication 创建
         if not QFontDatabase.hasFamily(t["font"]): t["font"] = FALLBACK_FONT
 
 DEFAULT_CFG = dict(theme="aurora", size=34, offset=0.0, trans=True, locked=False, x=None, y=None,
-                   over={}, width=960, radius=20, show_next=True, shadow=False, bold=True, only=False,
-                   dock="float", auto_dock=True, player="auto", auto_color=True)
+                   over={}, width=640, radius=20, show_next=True, shadow=False, bold=True, only=False,
+                   dock="float", auto_dock=True, player="auto", auto_color=True,
+                   follow_app=True, pause_hide=True, pause_secs=5, auto_update=True, rev=2)
 
 def load_cfg():
     try:
         with open(CFG_PATH, encoding="utf-8") as f:
-            return {**DEFAULT_CFG, **json.load(f)}
+            c = json.load(f)
+        if c.get("rev", 1) < 2:  # 默认长度由 960 改为 640：没有自己改过的一起更新，保持中心不动
+            if c.get("width", 960) == 960:
+                c["width"] = DEFAULT_CFG["width"]; k = "y" if c.get("dock") in ("left", "right") else "x"
+                if c.get(k) is not None: c[k] += (960 - c["width"]) // 2
+            c["rev"] = 2
+        return {**DEFAULT_CFG, **c}
     except Exception:
         return dict(DEFAULT_CFG)
 
@@ -106,9 +115,9 @@ class Player:
 
     def __init__(self, start=True):
         self.title = self.artist = ""
-        self.anchor = (0.0, time.time(), False)  # (进度, 本地时刻, 是否播放)，整体替换保证线程安全
+        self.anchor = (0.0, time.time(), False)  # (进度, 本地时刻, 是否播放[, 显示落后量])，整体替换保证线程安全
         self.timeline = None; self.lost_at = None
-        self.session = None; self.loop = None; self.hwnd = None
+        self.session = None; self.loop = None; self.hwnd = None; self.album = ""
         self.want = "auto"; self.source = None        # 指定的 / 当前跟随的播放器
         self.local = False; self.loop_len = 0.0       # 是否自己计时；歌曲时长（用于单曲循环归零）
         self.song_id = None; self.ne_log = None; self.titles = None
@@ -151,7 +160,7 @@ class Player:
         cands = {k: st == 4 for k, st in status.items()} | {k: v[3] for k, v in titled.items()}
         key = players.choose(cands, self.source, self.want)
         if key is None: return self.lost()
-        if key != self.source: self.source, self.timeline, self.song_id, self.lost_at = key, None, None, None
+        if key != self.source: self.source, self.timeline, self.song_id, self.lost_at = key, None, None, None; self.anchor = (*self.anchor[:3], 0.0)
         if key in titled:  # 没有系统媒体会话：窗口标题 + 自己计时
             self.session = None; self.hwnd, title, artist, playing = titled[key]
             if key == "netease" and log.song and (not log.name or norm(log.name) == norm(title)):
@@ -166,24 +175,33 @@ class Player:
             # 日志里的歌和系统上报的是同一首才采用
             if log.song and (not log.name or norm(log.name) == norm(p.title)):
                 return self.exact(p.title, p.artist, playing and log.playing, log.now(), log.song)
+        self.album = p.album_title or "" if hasattr(p, "album_title") else ""
         self.sync(p.title, p.artist, playing, t.position.total_seconds(), t.last_updated_time,
                   t.end_time.total_seconds())
 
     def exact(self, title, artist, playing, pos, song_id):
         self.lost_at = None; self.timeline = None; self.local = False
-        self.song_id = song_id; self.anchor = (pos, time.time(), playing)
-        self.title, self.artist = title, artist
+        self.put(pos, playing, (title, artist) == (self.title, self.artist))
+        self.song_id = song_id; self.title, self.artist = title, artist
+
+    SMALL = 2.5  # 小于这个秒数的偏差算校准，平滑处理；更大的算拖动进度
+
+    def put(self, pos, playing, smooth=True):
+        """采用新进度。小偏差不跳：暂停时画面停在原处，播放时略微加快，一两秒内追上。
+        例如 QQ 音乐按下暂停后会淡出约一秒，之后才上报最终进度。"""
+        lag = pos - self.now()
+        self.anchor = (pos, time.time(), playing, lag if smooth and abs(lag) < self.SMALL else 0.0)
 
     def shift(self, d):
         """自己计时的播放器：只校准当前这首，换歌后自动恢复。"""
-        pos, stamp, playing = self.anchor
+        pos, stamp, playing = self.anchor[:3]
         self.anchor = (max(0.0 if not playing else stamp - time.time(), pos + d), stamp, playing)
 
     def restart(self): self.anchor = (0.0, time.time(), self.playing)
 
     def lost(self, grace=GRACE):
         now = time.time()
-        self.anchor = (self.now(), now, False)  # 先冻结进度
+        self.put(self.raw(), False)  # 先冻结进度
         if self.lost_at is None: self.lost_at = now
         if now - self.lost_at >= grace:
             self.title = self.artist = ""; self.session = self.hwnd = self.source = self.song_id = None
@@ -193,7 +211,7 @@ class Player:
     def sync(self, title, artist, playing, pos, updated, end):
         """只有播放器上报了新进度才采用它，否则本地计时：暂停时冻结，恢复时接着走。"""
         self.lost_at = None; self.song_id = None
-        cur, now = self.now(), time.time()
+        cur = self.raw()
         age = (dt.datetime.now(dt.timezone.utc) - updated).total_seconds()
         if updated.year < 2000 or age < 0: age = 0.0
         new_song = (title, artist) != (self.title, self.artist)
@@ -209,12 +227,20 @@ class Player:
         elif new_song and not (pos < 3 and age < 3):
             cur = 0.0  # 歌名先变、进度还没上报
         self.timeline = (pos, updated)
-        self.anchor = (cur, now, playing)
+        self.put(cur, playing, not new_song)
         self.title, self.artist = title, artist
 
-    def now(self):
-        pos, stamp, playing = self.anchor
+    def raw(self):
+        """播放器的真实进度。"""
+        pos, stamp, playing = self.anchor[:3]
         return pos + (time.time() - stamp if playing else 0)
+
+    def now(self):
+        """用来显示的进度：真实进度减去还没追上的部分。"""
+        pos, stamp, playing, *rest = self.anchor; lag = rest[0] if rest else 0.0
+        if not playing: return pos - lag
+        t = time.time() - stamp
+        return pos + t - lag * max(0.0, 1 - t / max(0.6, abs(lag) * 1.5))
 
     def control(self, what):
         s = self.session
@@ -243,35 +269,6 @@ u32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_int] 
 def force_topmost(hwnd):
     # HWND_TOPMOST；NOSIZE | NOMOVE | NOACTIVATE | NOOWNERZORDER：只提层级，不抢焦点
     u32.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200)
-
-# ---------------- 竖排文字 ----------------
-LATIN = re.compile(r"[\x21-\x7e\u00a1-\u024f]+(?: +[\x21-\x7e\u00a1-\u024f]+)*")
-ROTATE = set("（）《》〈〉「」『』【】〔〕—–…～〜ー：；")
-
-def vertical_path(text, f):
-    """返回 (路径, ends)：列中心在 x=0、从 y=0 向下；ends[n] 是前 n 个字的长度。"""
-    fm, px = QFontMetricsF(f), f.pixelSize()
-    path, ends, y, i = QPainterPath(), [0.0], 0.0, 0
-    def rotated(t, base):
-        sub = QPainterPath(); sub.addText(QPointF(0, base), f, t)
-        path.addPath(QTransform().translate(0, y).rotate(90).map(sub))
-    while i < len(text):
-        m = LATIN.match(text, i)
-        if m:  # 英文/数字整段顺时针旋转
-            run = m.group(); rotated(run, fm.capHeight() / 2)
-            ends += [y + fm.horizontalAdvance(run[:k]) for k in range(1, len(run) + 1)]
-            y = ends[-1] + px * 0.08; ends[-1] = y; i = m.end(); continue
-        ch = text[i]; i += 1
-        if ch.isspace():
-            y += px * 0.4
-        elif ch in ROTATE:
-            rotated(ch, px * 0.38); y += px * 1.06
-        else:
-            dx, dy = (px * 0.55, -px * 0.55) if ch in "，。、" else (0, 0)
-            path.addText(QPointF(-fm.horizontalAdvance(ch) / 2 + dx, y + px * 0.88 + dy), f, ch)
-            y += px * 1.06
-        ends.append(y)
-    return path, ends
 
 # ---------------- 悬浮窗 ----------------
 class Ghost(QWidget):
@@ -313,6 +310,8 @@ class Ghost(QWidget):
 
 class LyricWindow(QWidget):
     MORPH = 0.36  # 停靠切换动画时长（秒）
+    NOTICE = 5    # 暂停隐藏前倒数几秒
+    TURN = 0.45   # 歌词换成提示的过渡时长，过渡完才开始倒数
     BAR = 34
 
     def __init__(self, player, cfg):
@@ -329,8 +328,11 @@ class LyricWindow(QWidget):
         self.backdrop = None; self.probe = None       # 歌词背后的 (颜色, 是否杂乱, 是否用浅色字) / 待采样区域
         self.lk = self.lk_from = self.lk_to = None; self.lk_key = None; self.lk_at = 0.0
         threading.Thread(target=self.watch_backdrop, daemon=True).start()
+        self.updater = None; self.from_player = None; self.notice = 0; self.notice_mix = 0.0; self.digit = (0, 0, 0.0); self.paged = {}
+        self.fade, self.fade_at, self.busy_at = 1.0, time.time(), time.time()  # 暂停后渐隐
+        self.prep_key, self.jobs, self.unders = None, deque(), {}
         self.text_rects = []; self.hover_until = 0.0; self.through = None
-        self.ease = QEasingCurve(QEasingCurve.OutCubic)
+        self.ease = QEasingCurve(QEasingCurve.OutCubic); self.slide = QEasingCurve(QEasingCurve.InOutCubic)
         self.relayout()
         g = QApplication.primaryScreen().availableGeometry()
         x = cfg["x"] if cfg["x"] is not None else g.center().x() - self.width() // 2
@@ -349,6 +351,26 @@ class LyricWindow(QWidget):
         if "font" in self.cfg["over"]: d["heavy"], d["scale"] = True, 1.0  # 自选字体不套用主题的字重/缩放
         if "bg" in self.cfg["over"]: d["bg2"] = None  # 自选背景色时用纯色
         return d
+
+    # ---- 暂停后渐隐 ----
+    def step_fade(self):
+        t = time.time(); dt_, self.fade_at = min(0.1, max(0.0, t - self.fade_at)), t
+        if self.player.playing or self.hover or self.drag is not None or self.morph or t < self.flash_until: self.busy_at = t
+        idle = t - self.busy_at - self.cfg["pause_secs"]; on = self.cfg["pause_hide"] and idle > 0
+        idle -= self.TURN
+        n = min(self.NOTICE, max(1, math.ceil(self.NOTICE - idle))) if on and self.player.title else 0  # 隐藏前的倒计时提示
+        if n and n != self.notice: self.digit = (self.notice or n, n, t)
+        self.notice = n
+        if not n and self.fade < 0.05: self.notice_mix = 0.0  # 已经隐去，恢复时直接显示歌词
+        else: self.notice_mix = max(0.0, min(1.0, self.notice_mix + (dt_ if n else -dt_) / self.TURN))
+        hide = on and (idle > self.NOTICE or not self.player.title)
+        self.fade = max(0.0, self.fade - dt_ / 0.9) if hide else min(1.0, self.fade + dt_ / 0.45)
+
+    def reveal(self):
+        """手动恢复：重新显示，暂停计时也重新开始。"""
+        self.poke(); self.show()
+
+    def poke(self): self.busy_at = time.time()  # 用户在操作：显示出来，重新计时
 
     # ---- 过场动画 ----
     def morph_state(self):
@@ -490,7 +512,7 @@ class LyricWindow(QWidget):
     def set_dock(self, d):
         if d == self.dock: return
         g, c = self.geom(), self.geometry().center()
-        self.begin_morph(); self.cfg["dock"] = d; self.relayout(c)
+        self.poke(); self.begin_morph(); self.cfg["dock"] = d; self.relayout(c)
         if d == "float":
             self.move(g.center() - self.rect().center())
         else:
@@ -524,7 +546,7 @@ class LyricWindow(QWidget):
         else:
             x, y = g.center().x() - (w - 1) // 2, g.bottom() + 1 - h - 60
         x = max(g.left(), min(x, g.right() + 1 - w)); y = max(g.top(), min(y, g.bottom() + 1 - h))
-        self.move(x, y); self.flash_until = time.time() + 2.4
+        self.move(x, y); self.flash_until = time.time() + 2.4; self.fade = 1.0
         self.show(); self.run_morph(); force_topmost(int(self.winId())); self.save_pos()
         if settings_win: settings_win.load()
 
@@ -548,6 +570,7 @@ class LyricWindow(QWidget):
     # ---- 每帧 ----
     def tick(self):
         key = (self.player.title, self.player.artist)
+        if self.player.source != self.from_player: self.from_player, self.key = self.player.source, None  # 换了播放器，重新取词
         if not key[0]:  # 播放器已关闭：清空歌词
             self.key, self.lines, self.idx = None, None, -1
         elif key != self.key:
@@ -564,8 +587,9 @@ class LyricWindow(QWidget):
                 else: break
             if i != self.idx:
                 self.idx, self.anim_start = i, time.time()
-        self.update_hit(); self.step_morph()
-        self.update()
+        was = self.fade; self.step_fade()
+        self.update_hit(); self.step_morph(); self.prepare()
+        if self.fade > 0 or was > 0: self.update()  # 完全隐去后不再重画
 
     def update_hit(self):
         """只有歌词文字和已显示的按钮接收鼠标，其余位置一律穿透到下层窗口。"""
@@ -615,7 +639,7 @@ class LyricWindow(QWidget):
         return self.player.now() + self.cfg["offset"] + 0.1
 
     def _load(self, key, song_id):
-        res = fetch_lyrics(*key, song_id)
+        res = fetch_lyrics(*key, song_id, self.player.source, self.player.album)  # 听谁的就先用谁的歌词
         if key == self.key and song_id == self.song_id:
             self.lines = res or "none"; self.player.loop_len = getattr(res, "duration", 0.0)
 
@@ -627,7 +651,8 @@ class LyricWindow(QWidget):
     # ---- 绘制 ----
     def paintEvent(self, _):
         if self.morph: return  # 过场期间由 Ghost 绘制
-        p = QPainter(self); z = self.press_scale()
+        if self.fade <= 0: self.text_rects = []; self.buttons = {}; return
+        p = QPainter(self); p.setOpacity(self.fade); z = self.press_scale()
         if z != 1.0:
             c = QRectF(self.rect()).center(); p.translate(c); p.scale(z, z); p.translate(-c)
         self.paint_content(p)
@@ -675,6 +700,34 @@ class LyricWindow(QWidget):
         if only and not self.player.title and time.time() > self.flash_until: return  # 仅歌词模式下没有音乐就什么都不显示
         cy = s * 0.85  # 层叠方向偏移，由 cross() 换算成坐标
         title = f"{self.player.title} - {self.player.artist}" if self.player.title else "等待播放…"
+        m = self.notice_mix; side = self.cross(1) - self.cross(0)  # 提示与歌词之间滑动并淡入淡出
+        def layer(alpha, move, draw):
+            if alpha <= 0.01: return
+            p.save(); p.setOpacity(p.opacity() * alpha); d = move * s * side
+            p.translate(d, 0) if self.vertical else p.translate(0, d)
+            draw(); p.restore()
+        ease = lambda k: self.ease.valueForProgress(max(0.0, min(1.0, k)))
+        out, inn = ease(m / 0.6), ease((m - 0.25) / 0.75)
+        layer(1 - out, -0.7 * out, lambda: self.paint_lyric(p, th, s, cy, title))
+        layer(inn, 0.7 * (1 - inn), lambda: self.paint_notice(p, th, s, cy))
+
+    WIDE = {ord("0") + n: 0xFF10 + n for n in range(10)}
+
+    def paint_notice(self, p, th, s, cy):
+        old, new, at = self.digit; e = self.ease.valueForProgress(min(1.0, (time.time() - at) / 0.35)) if old != new else 1.0
+        tpl = "检测到音乐暂停，将在 {} 秒后隐藏桌面歌词"
+        if self.vertical:  # 竖排时倒计时数字正立：全角数字不随英文旋转
+            tpl = tpl.replace(" ", ""); old, new = (str(v).translate(self.WIDE) for v in (old, new))
+        i = tpl.index("{"); text = tpl.format(new); k = i + len(str(new))
+        # 只有数字翻动，其余文字不动
+        self.draw_line(p, text, cy, s * 0.72, 1, None, solid=True,
+                       parts=[(0, i, 1, 0), (k, len(text), 1, 0), (i, k, e, (1 - e) * s * 0.6)])
+        if e < 1:
+            was = tpl.format(old)
+            self.draw_line(p, was, cy, s * 0.72, 1, None, solid=True, parts=[(i, i + len(str(old)), 1 - e, -e * s * 0.6)])
+        self.draw_line(p, "继续播放音乐后会重新显示", cy + s * 1.05, s * 0.5, 1, None, color=th["trans"] + (230,))
+
+    def paint_lyric(self, p, th, s, cy, title):
         if not isinstance(self.lines, list):
             msg = {"loading": "正在寻找歌词…", "none": "未找到歌词"}.get(self.lines, "")
             self.draw_line(p, title, cy, s * 0.85, 1, None, solid=True)
@@ -687,20 +740,20 @@ class LyricWindow(QWidget):
         now = self.now()
         if cur is None:  # 前奏：显示歌名 + 第一句预告
             self.draw_line(p, title, cy, s * 0.85, 1, None, solid=True)
-            if nxt: self.draw_line(p, nxt["text"], cy + s * 1.15, s * 0.6, 1, None, color=th["dim"])
+            if nxt: self.draw_line(p, nxt["text"], cy + s * 1.15, s * 0.6, 1, None, color=th["dim"], long="head")
             return
         shift = (1 - e) * s * 0.9
         prev = self.line(self.idx - 1)
         if prev and k < 1:
-            self.draw_line(p, prev["text"], cy - s * 0.9 * e, s, 1 - e, 1.0)
-        self.draw_line(p, cur["text"], cy + shift, s * (0.88 + 0.12 * e), 0.3 + 0.7 * e,
-                       self.progress(cur, now), words=cur["words"], now=now)
+            self.draw_line(p, prev["text"], cy - s * 0.9 * e, s, 1 - e, 1.0, long="tail")
+        self.draw_line(p, cur["text"], cy + shift, s, 0.3 + 0.7 * e,
+                       self.progress(cur, now), words=cur["words"], now=now, long="scroll", span=cur)
         y2 = cy + s * 1.0 + shift * 0.6
         if self.cfg["trans"] and cur.get("trans"):
-            self.draw_line(p, cur["trans"], y2, s * 0.5, e, None, color=th["trans"] + (230,))
+            self.draw_line(p, cur["trans"], y2, s * 0.5, e, None, color=th["trans"] + (230,), now=now, long="scroll", span=cur)
             y2 += s * 0.75
         if nxt and self.cfg["show_next"]:
-            self.draw_line(p, nxt["text"], y2 + s * 0.12, s * 0.58, e, None, color=th["dim"])
+            self.draw_line(p, nxt["text"], y2 + s * 0.12, s * 0.58, e, None, color=th["dim"], long="head")
 
     def progress(self, l, now):
         return max(0.0, min(1.0, (now - l["t"]) / max(0.3, l["end"] - l["t"])))
@@ -715,8 +768,8 @@ class LyricWindow(QWidget):
         room = max(0, (b0.top() if self.vertical else b0.left()) - r.left() - 30)
         title = QFontMetricsF(f).elidedText(title, Qt.ElideRight, min(300, room))
         if self.vertical:
-            path, _ = vertical_path(title, f)
-            p.fillPath(path.translated(b0.center().x(), r.top() + 18), fg)
+            path, _ = Kit.get(th["font"], QFont.Normal).shape(title, True); k = 13 / REF
+            p.fillPath(QTransform(k, 0, 0, k, b0.center().x(), r.top() + 18).map(path), fg)
         else:
             p.drawText(QRectF(r.left() + 18, b0.top(), 300, 24), Qt.AlignVCenter | Qt.AlignLeft, title)
         icons = [("prev", "\uE892"), ("toggle", "\uE769" if self.player.playing else "\uE768"),
@@ -733,70 +786,152 @@ class LyricWindow(QWidget):
                 p.drawEllipse(br.center(), 13, 13)
             p.setPen(fg); p.drawText(br, Qt.AlignCenter, ch)
 
-    def draw_line(self, p, text, y, size, alpha, fill, words=None, now=0.0, color=None, solid=False):
+    def weight_for(self, size, th):
+        if not (self.cfg["bold"] and th.get("heavy", True)): return QFont.Normal
+        return QFont.Bold if size >= 24 else QFont.DemiBold
+
+    def under(self, kit, text, sc, th):
+        """文字下面的阴影和描边，画成图片缓存：描边很慢，不能每帧重算。返回 (偏移, 图片) 或 None。"""
+        line = th.get("outline"); shade = th["alpha"] < 0.5 or self.cfg["shadow"] or self.cfg["only"]  # 透明背景时加阴影保证可读
+        if not line and not shade: return None
+        dark = th.get("light_text", sum(th["bg"]) < 384); d = self.devicePixelRatioF()  # 深色字用白色光晕
+        key = (id(kit), text, self.vertical, round(sc, 4), d, line, shade, dark)
+        if key not in self.unders:
+            path = QTransform.fromScale(sc, sc).map(kit.shape(text, self.vertical)[0])
+            pen = max(1.5, REF * sc * 0.11); b = path.boundingRect().adjusted(-pen - 2, -pen - 2, pen + 2, pen + 5)
+            pm = QPixmap(math.ceil(b.width() * d), math.ceil(b.height() * d)); pm.setDevicePixelRatio(d); pm.fill(Qt.transparent)
+            q = QPainter(pm); q.setRenderHint(QPainter.Antialiasing); q.translate(-b.topLeft()); sh = 0 if dark else 255
+            if shade:
+                for dy, sa in ((2.5, 90), (1.2, 120)): q.fillPath(path.translated(0, dy), QColor(sh, sh, sh, sa))
+            if line: q.strokePath(path, QPen(QColor(*line), pen, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            q.end(); self.unders[key] = (b.topLeft(), pm)
+            while len(self.unders) > 200: self.unders.pop(next(iter(self.unders)))
+        return self.unders[key]
+
+    def prepare(self):
+        """提前生成后面要用的文字轮廓，一次只做一小步，切句时就不用临时算。"""
+        th, s = self.theme, self.cfg["size"]; k = th.get("scale", 1.0); lines = self.lines
+        key = (id(lines), th["font"], self.vertical, s, self.cfg["bold"], th.get("heavy", True))
+        if key != self.prep_key:
+            self.prep_key = key; big, mid, small = (Kit.get(th["font"], self.weight_for(s * z * k, th)) for z in (1, 0.58, 0.5))
+            self.jobs = deque([(big, None), (mid, None)]); self.jobs_big = big
+            if isinstance(lines, list):
+                for l in lines:
+                    self.jobs += [(big, l["text"]), (mid, l["text"])] + ([(small, l["trans"])] if l.get("trans") else [])
+        if self.jobs and time.time() - self.anim_start > 0.5 and self.drag is None and not self.morph:
+            kit, text = self.jobs[0]
+            if text is None:
+                if kit.rank_step(): return
+            else:
+                for i, j, *_ in self.split(kit, text, s * k / REF)[0] if kit is self.jobs_big else ():
+                    kit.shape(text[i:j], self.vertical)
+                kit.shape(text, self.vertical)
+            self.jobs.popleft()
+        elif self.lk and self.line(self.idx + 1) and time.time() - self.anim_start > 0.5:  # 下一句的描边也先画好
+            text = self.line(self.idx + 1)["text"]; kit = Kit.get(th["font"], self.weight_for(s * k, th))
+            for i, j, *_ in self.split(kit, text, s * k / REF)[0] or [(0, len(text))]: self.under(kit, text[i:j], s * k / REF, self.lk)
+
+    def split(self, kit, text, sc):
+        """太长的句子分屏。返回 (小段, 各屏, 一屏长度)，放得下时小段为空。长度单位为像素。"""
+        total = self.height() if self.vertical else self.width()
+        key = (id(kit), text, self.vertical, round(sc, 4), total)
+        if key not in self.paged:
+            unit = REF * sc; limit = total - max(80, unit * 2.4); ends = [e * sc for e in kit.shape(text, self.vertical)[1]]
+            if ends[-1] <= limit + unit / 2: self.paged[key] = ((), (), limit)
+            else:
+                t = tokens(text, ends, limit); self.paged[key] = (t, pages(t, ends, limit, unit / 2, unit), limit)
+            while len(self.paged) > 300: self.paged.pop(next(iter(self.paged)))
+        return self.paged[key]
+
+    def scroll(self, toks, pgs, ends, total, when, now, tail):
+        """长句此刻的位置。返回 (整句起点坐标, [(起, 止, 透明度, 0)])。
+        每个字按自己超出显示范围的多少整体淡出，所以不会出现被切掉一半的字。"""
+        def view(q):
+            a, b, _ = q; l, r = ends[toks[a][0]], ends[toks[b - 1][2]]; left = (total - (r - l)) / 2
+            return left - l, left, left + r - l
+        n, e = len(pgs) - 1, 1.0
+        if not tail:
+            times = [when(q[2]) for q in pgs]; n = max([i for i in range(1, len(pgs)) if now >= times[i]], default=0)
+            room = times[n + 1] - times[n] if n + 1 < len(pgs) else 9
+            if n: e = self.slide.valueForProgress(max(0.0, min(1.0, (now - times[n]) / max(0.12, min(0.6, room * 0.9)))))
+        x, left, right = (u + (v - u) * e for u, v in zip(view(pgs[max(0, n - 1)]), view(pgs[n])))
+        out = []
+        for i, j, k in toks:
+            p0, p1 = x + ends[i], x + ends[k]; over = max(left - p0, p1 - right, 0.0)
+            a = 1 - over / max(1.0, min(p1 - p0, 30.0))
+            if a > 0.01: out.append((i, j, 1.0 if a > 0.995 else a, 0))
+        return x, out
+
+    def draw_line(self, p, text, y, size, alpha, fill, words=None, now=0.0, color=None, solid=False,
+                  long="fit", span=None, parts=None):
+        """long：放不下时怎么办。fit 缩小，scroll 跟着进度滚动，head 只显示开头，tail 停在末尾。
+        parts：[(起, 止, 透明度, 层叠方向偏移)]，分段绘制。"""
         if not text or alpha <= 0.01: return
-        th = self.lk; size *= th.get("scale", 1.0)
-        f = QFont(th["font"]); f.setPixelSize(max(8, int(size)))
-        f.setWeight((QFont.Bold if size >= 24 else QFont.DemiBold) if self.cfg["bold"] and th.get("heavy", True) else QFont.Normal)
-        f.setLetterSpacing(QFont.PercentageSpacing, 104)
-        v, pos = self.vertical, self.cross(y)
-        total = self.height() if v else self.width(); maxw = total - 80
-        def measure():
-            if v:
-                pt, en = vertical_path(text, f); return pt, en, en[-1]
-            return None, None, QFontMetricsF(f).horizontalAdvance(text)
-        path, ends, w = measure()
-        if w > maxw:
-            f.setPixelSize(max(8, int(size * maxw / w))); path, ends, w = measure()
-        fm = QFontMetricsF(f); x = (total - w) / 2  # x：沿文字方向的起点
-        if v:
-            path.translate(pos, x)
-        else:
-            path = QPainterPath(); path.addText(QPointF(x, pos + fm.ascent() / 2 - 2), f, text)
-        a = max(0.0, min(1.0, alpha))
-        hit = path.boundingRect().adjusted(-8, -6, 8, 6); self.text_rects.append(hit)
-        p.fillRect(hit, QColor(0, 0, 0, 1))  # 笔画间的全透明像素收不到鼠标，垫一层看不见的底
-        if th["alpha"] < 0.5 or self.cfg["shadow"] or self.cfg["only"]:  # 透明背景时加阴影保证可读
-            sh = 0 if th.get("light_text", sum(th["bg"]) < 384) else 255  # 浅色主题是深色字，用白色光晕
-            for d, sa in ((2.5, 90), (1.2, 120)):
-                p.save(); p.translate(0, d); p.fillPath(path, QColor(sh, sh, sh, int(sa * a))); p.restore()
-        def col(c): return QColor(c[0], c[1], c[2], int((c[3] if len(c) > 3 else 255) * a))
-        if th.get("outline"):
-            p.strokePath(path, QPen(col(th["outline"]), max(1.5, f.pixelSize() * 0.11), Qt.SolidLine,
-                                    Qt.RoundCap, Qt.RoundJoin))
-        if solid:
-            p.fillPath(path, self.sung_brush(x, w, a)); return
-        base = color or th["unsung"]
-        p.fillPath(path, col(base))
-        if fill is None: return
-        # 计算填充位置：逐字有数据就按字，否则按整行进度
+        th = self.lk; size *= th.get("scale", 1.0); v = self.vertical
+        kit = Kit.get(th["font"], self.weight_for(size, th)); sc = size / REF
+        toks, pgs, limit = self.split(kit, text, sc) if long != "fit" else ((), (), 0)
+        if toks and long == "head":
+            return self.draw_line(p, text[:toks[pgs[0][1] - 1][2]].rstrip("，。、,. ") + "…", y, size / th.get("scale", 1.0), alpha, fill, color=color)
+        ends = kit.shape(text, v)[1]; total = self.height() if v else self.width()
+        if not toks and long == "fit": sc = min(sc, (total - 80) / max(1, ends[-1]))
+        ends = [e * sc for e in ends]; w = ends[-1]; a0 = max(0.0, min(1.0, alpha))
+
+        seq = []  # 逐字：[(开始, 时长, 起点长度, 终点长度)]
         if words:
-            def upto(t):  # 前缀 t 的长度
-                return ends[min(len(t), len(ends) - 1)] if v else fm.horizontalAdvance(t)
-            fx, acc = x, ""
+            acc = 0
             for ws, wd, wt in words:
-                if now < ws: break
                 if not acc: wt = wt.lstrip()  # 与整行文本的 strip 对齐
-                frac = min(1.0, (now - ws) / max(0.05, wd))
-                fx = x + upto(acc) + (upto(acc + wt) - upto(acc)) * frac
-                acc += wt
-                if frac < 1: break
-        else:
+                b = min(len(text), acc + len(wt)); seq.append((ws, max(0.05, wd), ends[acc], ends[b])); acc = b
+        def when(at):  # 唱到长度 at 的时刻
+            for ws, wd, l, r in seq:
+                if r >= at: return ws + wd * max(0.0, min(1.0, (at - l) / max(0.01, r - l)))
+            return span["t"] + max(0.3, span["end"] - span["t"]) * at / max(1, w)
+
+        x = (total - w) / 2  # 整句起点在文字方向上的坐标
+        segs = parts or [(0, len(text), 1, 0)]
+        if toks: x, segs = self.scroll(toks, pgs, ends, total, when, now, long == "tail")
+
+        groups, rect = {}, QRectF()
+        for i, j, a, dy in segs:  # 先画全部阴影和描边，再画字，避免后一个字的描边压住前一个字
+            if a <= 0.01: continue
+            pos, x0, sub = self.cross(y + dy), x + ends[i], text[i:j]
+            at = (pos, x0) if v else (x0, pos + kit.fm.ascent() * sc / 2 - 2)
+            path = QTransform(sc, 0, 0, sc, *at).map(kit.shape(sub, v)[0]); rect = rect.united(path.boundingRect())
+            under = self.under(kit, sub, sc, th)
+            if under:
+                p.save(); p.setOpacity(p.opacity() * a0 * a); p.setRenderHint(QPainter.SmoothPixmapTransform)
+                p.drawPixmap(QPointF(*at) + under[0], under[1]); p.restore()
+            if a in groups: groups[a].addPath(path)
+            else: groups[a] = path
+        if not groups: return
+        hit = rect.adjusted(-8, -6, 8, 6); self.text_rects.append(hit)
+        p.fillRect(hit, QColor(0, 0, 0, 1))  # 笔画间的全透明像素收不到鼠标，垫一层看不见的底
+
+        fx = None
+        if fill is not None and not solid:
             fx = x + w * fill
-        if fx <= x: return
+            if seq:
+                fx = x
+                for ws, wd, l, r in seq:
+                    if now < ws: break
+                    fx = x + l + (r - l) * min(1.0, (now - ws) / wd)
+        for a, path in groups.items(): self.fill_path(p, path, a0 * a, x, w, fx, solid, color or th["unsung"])
+
+    def fill_path(self, p, path, a, x, w, fx, solid, base):
+        v = self.vertical
+        if solid: p.fillPath(path, self.sung_brush(x, w, a)); return
+        p.fillPath(path, QColor(base[0], base[1], base[2], int((base[3] if len(base) > 3 else 255) * a)))
+        if fx is None or fx <= x: return
         p.save()
-        # 柔边擦除：用渐变 alpha 遮罩模拟
-        p.setClipRect(QRectF(0, 0, self.width(), fx) if v else QRectF(0, 0, fx, self.height()))
-        p.fillPath(path, self.sung_brush(x, w, a))
-        p.restore()
-        soft = 14
+        p.setClipRect(QRectF(0, 0, self.width(), fx) if v else QRectF(0, 0, fx, self.height()), Qt.IntersectClip)
+        p.fillPath(path, self.sung_brush(x, w, a)); p.restore()
+        soft = 14  # 柔边：用渐变透明度过渡
         p.save()
-        p.setClipRect(QRectF(0, fx, self.width(), soft) if v else QRectF(fx, 0, soft, self.height()))
+        p.setClipRect(QRectF(0, fx, self.width(), soft) if v else QRectF(fx, 0, soft, self.height()), Qt.IntersectClip)
         g = QLinearGradient(0, fx, 0, fx + soft) if v else QLinearGradient(fx, 0, fx + soft, 0)
         c = QColor(self.lk["sung"][-1]); c.setAlpha(int(160 * a)); g.setColorAt(0, c)
         c2 = QColor(c); c2.setAlpha(0); g.setColorAt(1, c2)
-        p.fillPath(path, g)
-        p.restore()
+        p.fillPath(path, g); p.restore()
 
     def sung_brush(self, x, w, a):
         g = QLinearGradient(0, x, 0, x + max(1, w)) if self.vertical else QLinearGradient(x, 0, x + max(1, w), 0)
@@ -854,22 +989,26 @@ class LyricWindow(QWidget):
         lock_act.setChecked(on)
 
     def set_only(self, on):
-        self.cfg["only"] = on; save_cfg(self.cfg); only_act.setChecked(on)
+        self.poke(); self.cfg["only"] = on; save_cfg(self.cfg); only_act.setChecked(on)
         if settings_win: settings_win.load()
 
     def set_theme(self, k):
-        self.cfg["theme"] = k; self.cfg["over"] = {}
+        self.poke(); self.cfg["theme"] = k; self.cfg["over"] = {}
         self.cfg["radius"] = THEMES[k].get("radius", 20); save_cfg(self.cfg)
         if settings_win: settings_win.load()
         for a in theme_group.actions(): a.setChecked(a.data() == k)
 
     def set_size(self, v):
-        self.cfg["size"] = max(20, min(72, v)); save_cfg(self.cfg)
+        self.poke(); self.cfg["size"] = max(20, min(72, v)); save_cfg(self.cfg)
         bottom, c, g = self.y() + self.height(), self.geometry().center(), self.geom()
         self.relayout(c)
         if self.dock == "float": self.move(self.x(), bottom - self.height())
         else: self.snap(c, g)
         if settings_win: settings_win.load()
+
+    def set_follow(self, on):
+        self.cfg["follow_app"] = on; save_cfg(self.cfg); watch.autostart(on)
+        if on: watch.spawn("watch.py", "--seen")  # 关闭时后台程序读到设置会自己退出
 
     def set_player(self, k):
         self.cfg["player"] = self.player.want = k; save_cfg(self.cfg)
@@ -901,7 +1040,7 @@ def build_menu(w, cfg):
     nxt = menu.addAction("下一首", lambda: w.player.control("next"))
     menu.addSeparator()
     hide = menu.addAction("隐藏歌词", w.hide)
-    back = menu.addAction("恢复歌词", w.show)
+    back = menu.addAction("恢复歌词", w.reveal)
     def check(text, fn):
         a = QAction(text, menu, checkable=True); a.triggered.connect(fn); menu.addAction(a); return a
     menu.addAction("找回歌词", w.locate)
@@ -932,7 +1071,8 @@ def build_menu(w, cfg):
         song.setText(QFontMetricsF(menu.font()).elidedText(name, Qt.ElideRight, 220).replace("&", "&&"))
         play.setText("暂停" if pl.playing else "播放")
         for a in (play, prev, nxt): a.setVisible(pl.session is not None or not has); a.setEnabled(pl.session is not None)
-        hide.setEnabled(w.isVisible()); back.setEnabled(not w.isVisible())
+        shown = w.isVisible() and w.fade > 0
+        hide.setEnabled(shown); back.setEnabled(not shown)
         again.setEnabled(has and pl.local)
         lock_act.setChecked(cfg["locked"]); only_act.setChecked(cfg["only"]); tr.setChecked(cfg["trans"])
         for a in theme_group.actions(): a.setChecked(a.data() == cfg["theme"])
@@ -948,8 +1088,12 @@ def open_settings():
 
 
 if __name__ == "__main__":
+    if "--selfcheck" in sys.argv: sys.exit(0)  # 更新前的试运行：能走到这里说明各模块都能正常加载
     mutex = single_instance()
     if mutex is None: sys.exit(0)
+    def relaunch():
+        k = ctypes.WinDLL("kernel32"); k.CloseHandle.argtypes = [ctypes.c_void_p]; k.CloseHandle(mutex); update.restart()
+    if update.apply(): relaunch(); sys.exit(0)  # 装上次下载好的新版本
     # 让任务栏显示自己的图标，而不是 Python 的
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("XiaoJin.DesktopLyric")
     app = QApplication(sys.argv); app.setApplicationDisplayName("小金桌面歌词")
@@ -967,5 +1111,22 @@ if __name__ == "__main__":
         tray_state[0] = st; tray.setIcon(on_icon if pl.playing else idle_icon)
         tray.setToolTip(("小金桌面歌词\n" + pl.title)[:120] if pl.title else "小金桌面歌词")
     tray_timer = QTimer(); tray_timer.timeout.connect(sync_tray); tray_timer.start(500); sync_tray()
+    if cfg["follow_app"]:
+        try: watch.autostart(True); watch.spawn("watch.py", "--seen")
+        except OSError as e: print("autostart:", e)
+    leave = watch.Leave()
+    def check_players():  # 播放器都退出后，歌词也退出
+        if cfg["follow_app"] and leave.step(watch.running(cfg["player"]), time.time()): app.quit()
+    leave_timer = QTimer(); leave_timer.timeout.connect(check_players); leave_timer.start(1500)
+    updater = window.updater = update.Updater(lambda: cfg["auto_update"]); updater.start()
+    def install_now(): updater.again = True; app.quit()
+    updater.again = False; updater.install_now = install_now
+    def tell_update():
+        if updater.fresh:
+            updater.fresh = False
+            tray.showMessage("小金桌面歌词", f"新版本 {updater.ready} 已准备好，退出后自动安装", icons.icon(), 5000)
+    update_timer = QTimer(); update_timer.timeout.connect(tell_update); update_timer.start(2000)
     tray.show(); window.show()
-    sys.exit(app.exec())
+    code = app.exec(); window.hide(); tray.hide()
+    if (update.apply() or updater.again) and updater.again: relaunch()
+    os._exit(code)  # 后台线程可能还在下载，直接结束

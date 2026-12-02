@@ -3,11 +3,12 @@
 import ctypes, time
 from PySide6.QtCore import Qt, QSize, QRectF, QPointF, QTimer, QVariantAnimation, QEasingCurve, Signal
 from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetricsF, QPainter, QPainterPath, QPen,
-                           QLinearGradient)
+                           QLinearGradient, QTransform)
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QSlider,
                                QDoubleSpinBox, QFontComboBox, QColorDialog, QFrame, QButtonGroup,
                                QAbstractButton, QAbstractSpinBox, QStackedWidget, QScrollArea, QSizePolicy)
-import icons, players
+import icons, players, update
+from glyphs import Kit, REF
 
 BG, SIDE, CARD = "#141416", "#0E0E10", "#1C1C1F"
 TEXT, SUB, GOLD = "#F1EEE8", "#8F8C86", "#DDB871"
@@ -52,6 +53,7 @@ QFrame#stepper QPushButton:hover {{ background: #34343A; color: {TEXT}; }}
 QPushButton#ghost {{ background: #26262A; border: 1px solid #34343A; border-radius: 8px; padding: 8px 16px; }}
 QPushButton#ghost:hover {{ border-color: #55555B; }}
 QPushButton#ghost:pressed {{ background: #1F1F23; }}
+QPushButton#ghost:disabled {{ color: #5C5A56; }}
 QToolTip {{ background: #26262A; color: {TEXT}; border: 1px solid #34343A; padding: 4px 8px; }}
 QDialog {{ background: {BG}; }}
 QDialog QPushButton {{ background: #26262A; border: 1px solid #34343A; border-radius: 6px; padding: 5px 14px; }}
@@ -219,18 +221,15 @@ class ThemeTile(QAbstractButton):
 
 def draw_sample(p, r, t, text, size, k, bold=True, shadow=False):
     """在 r 中央画一行半填色歌词。"""
-    f = QFont(t["font"]); f.setPixelSize(round(size * t.get("scale", 1.0)))
-    f.setWeight(QFont.Bold if bold and t.get("heavy", True) else QFont.Normal)
-    fm = QFontMetricsF(f); w = fm.horizontalAdvance(text)
-    if w > r.width() - 24:
-        f.setPixelSize(max(8, int(f.pixelSize() * (r.width() - 24) / w))); fm = QFontMetricsF(f)
-        w = fm.horizontalAdvance(text)
-    path = QPainterPath(); path.addText(QPointF(0, 0), f, text); b = path.boundingRect()
-    x = r.center().x() - b.center().x(); path.translate(x, r.center().y() - b.center().y())
+    kit = Kit.get(t["font"], QFont.Bold if bold and t.get("heavy", True) else QFont.Normal)
+    path, ends = kit.shape(text); sc = min(size * t.get("scale", 1.0) / REF, (r.width() - 24) / max(1, ends[-1]))
+    w, b = ends[-1] * sc, path.boundingRect()
+    x = r.center().x() - b.center().x() * sc
+    path = QTransform(sc, 0, 0, sc, x, r.center().y() - b.center().y() * sc).map(path)
     if shadow:
         s = 255 if sum(t["bg"]) >= 384 else 0; p.fillPath(path.translated(0, 1.8), QColor(s, s, s, 120))
     if t.get("outline"):
-        p.strokePath(path, QPen(to_q(t["outline"]), max(1.5, f.pixelSize() * 0.11), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.strokePath(path, QPen(to_q(t["outline"]), max(1.5, REF * sc * 0.11), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
     p.fillPath(path, to_q(t["unsung"]))
     g = QLinearGradient(x, 0, x + max(1, w), 0); n = max(1, len(t["sung"]) - 1)
     for i, c in enumerate(t["sung"]): g.setColorAt(i / n, QColor(c))
@@ -340,7 +339,7 @@ class SettingsWindow(QWidget):
         for i, (glyph, name, page) in enumerate((
                 ("\uE790", "主题", self.page_theme), ("\uE771", "背景与外形", self.page_look),
                 ("\uE8D2", "文字与颜色", self.page_text), ("\uE8D6", "歌词", self.page_lyric),
-                ("\uE7F4", "位置与锁定", self.page_place), ("\uE7F6", "播放器", self.page_player))):
+                ("\uE7F4", "位置与锁定", self.page_place), ("\uE7F6", "播放器", self.page_player), ("\uE895", "更新", self.page_update))):
             b = NavButton(glyph, name); grp.addButton(b); sv.addWidget(b); self.nav.append(b)
             b.clicked.connect(lambda _=False, i=i: self.go(i))
             sc = QScrollArea(); sc.setWidgetResizable(True); sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -359,7 +358,9 @@ class SettingsWindow(QWidget):
 
     def show_song(self):
         if not self.isVisible(): return
-        pl = self.w.player; f = QFontMetricsF(self.song.font())
+        src = getattr(self.w.lines, "source", "")
+        self.src_text.setText((f"当前歌词来自{src}。" if src else "") + "优先使用正在跟随的播放器自己的歌词，找不到时再查其他来源。")
+        self.show_update(); pl = self.w.player; f = QFontMetricsF(self.song.font())
         state = f"{pl.name} · {'播放中' if pl.playing else '已暂停'}" if pl.name else "播放中" if pl.playing else "已暂停"
         self.now_player.setText(
             "还没有检测到播放器。打开播放器放一首歌试试。" if not pl.name else
@@ -403,6 +404,7 @@ class SettingsWindow(QWidget):
 
     def apply(self, key=None, val=None, over=False):
         if self.loading: return
+        self.w.poke()
         if key:
             if over: self.cfg["over"][key] = val
             else: self.cfg[key] = val
@@ -424,7 +426,7 @@ class SettingsWindow(QWidget):
         self.s_alpha = Slider(0, 100, "%", lambda v: self.apply("alpha", v / 100, over=True))
         self.c_bg = ColorButton("背景颜色", lambda c: self.apply("bg", [c.red(), c.green(), c.blue()], over=True), False)
         self.s_radius = Slider(0, 40, " px", lambda v: self.apply("radius", v))
-        self.s_width = Slider(500, 1800, " px", self.call(lambda v: self.w.set_width(v)))
+        self.s_width = Slider(360, 1800, " px", self.call(lambda v: self.w.set_width(v)))
         return self.page(
             self.card(("仅显示歌词", "隐藏背景、边框和工具栏，只留文字", self.ck_only)),
             "背景", self.card(("不透明度", "", self.s_alpha), ("颜色", "", self.c_bg), ("圆角", "", self.s_radius)),
@@ -461,8 +463,13 @@ class SettingsWindow(QWidget):
         self.sp_off = Stepper(-10, 10, 0.1, 1, " 秒", lambda v: self.apply("offset", round(v, 2)))
         self.ck_trans = Switch(lambda on: self.apply("trans", on))
         self.ck_next = Switch(lambda on: self.apply("show_next", on))
-        return self.page("同步", self.card(("歌词偏移", "正数提前，负数延后", self.sp_off)),
-                         "显示", self.card(("翻译", "外文歌有翻译时显示", self.ck_trans), ("下一句", "", self.ck_next)))
+        self.ck_pause = Switch(lambda on: self.apply("pause_hide", on))
+        self.sp_pause = Stepper(1, 600, 1, 0, " 秒", lambda v: self.apply("pause_secs", int(v)))
+        self.src_text = label("", "sub"); self.src_text.setWordWrap(True)
+        return self.page(self.src_text, "同步", self.card(("歌词偏移", "正数提前，负数延后", self.sp_off)),
+                         "显示", self.card(("翻译", "外文歌有翻译时显示", self.ck_trans), ("下一句", "", self.ck_next)),
+                         "暂停时", self.card(("暂停后渐隐", "先提示并倒数 5 秒，再渐隐；继续播放时重新显示", self.ck_pause),
+                                           ("等待时间", "", self.sp_pause)))
 
     def page_player(self):
         box = QWidget(); g = QGridLayout(box); g.setContentsMargins(16, 16, 16, 16); g.setSpacing(8)
@@ -470,11 +477,49 @@ class SettingsWindow(QWidget):
         for n, (k, name) in enumerate([("auto", "自动")] + [(k, v[0]) for k, v in players.PLAYERS.items()]):
             b = Chip(name); grp.addButton(b); g.addWidget(b, n // 4, n % 4); self.pl_btns[k] = b
             b.clicked.connect(lambda _=False, k=k: self.w.set_player(k))
+        self.ck_follow = Switch(self.call(lambda on: self.w.set_follow(on)))
         self.now_player = label("", "sub"); self.now_player.setWordWrap(True)
         return self.page(
             "跟随哪个播放器", self.card(box), self.now_player,
+            self.card(("随播放器启动和关闭", "播放器打开时自动启动歌词，退出时一起退出。会添加一个开机启动项，关闭后自动删除", self.ck_follow)),
             "说明", self.card(("自动", "跟随正在播放的那个。浏览器和视频软件不会被识别", []),
                             ("QQ 音乐、酷狗音乐没反应", "在播放器的设置里开启「系统播放控件」或「系统媒体传输控件」", [])))
+
+    def page_update(self):
+        self.up_btn = QPushButton("检查更新"); self.up_btn.setObjectName("ghost"); self.up_btn.setCursor(Qt.PointingHandCursor)
+        self.up_btn.clicked.connect(self.do_update)
+        test = QPushButton("测速"); test.setObjectName("ghost"); test.setCursor(Qt.PointingHandCursor); self.up_test = test
+        test.clicked.connect(lambda: self.w.updater and self.w.updater.test_lines())
+        self.ck_update = Switch(lambda on: self.apply("auto_update", on))
+        self.up_text = label("", "sub"); self.up_text.setWordWrap(True)
+        self.up_notes = label(""); self.up_notes.setWordWrap(True); self.up_notes.setContentsMargins(18, 14, 18, 14)
+        self.up_card = self.card(self.up_notes); self.up_card.hide()
+        box = QWidget(); g = QGridLayout(box); g.setContentsMargins(18, 14, 18, 14); g.setHorizontalSpacing(24); g.setVerticalSpacing(10)
+        self.up_lines = {}
+        for n, name in enumerate(update.LINES):
+            a, b = label(name), label("—", "value"); b.setAlignment(Qt.AlignRight | Qt.AlignVCenter); c = n % 2 * 2
+            g.addWidget(a, n // 2, c); g.addWidget(b, n // 2, c + 1); self.up_lines[name] = (a, b)
+        return self.page(
+            self.card((f"当前版本 {update.current()['version']}", "", self.up_btn),
+                      ("自动更新", "每 6 小时检查一次，下载好后在退出时安装", self.ck_update)), self.up_text, self.up_card,
+            "下载线路", self.card(("自动选择最快的线路", "文件由 GitHub 或 jsDelivr 官方提供的校验值核对，线路只负责传输", test), box))
+
+    def do_update(self):
+        u = self.w.updater
+        if not u: return
+        if u.ready: u.install_now()
+        else: u.check()
+
+    def show_update(self):
+        u = self.w.updater
+        if not u: return
+        self.up_text.setText(u.text or (f"新版本 {u.ready} 已准备好，退出后自动安装" if u.ready else "")); self.up_text.setVisible(bool(self.up_text.text()))
+        self.up_btn.setText("重启并安装" if u.ready else "检查更新"); self.up_btn.setEnabled(not u.busy); self.up_test.setEnabled(not u.busy)
+        self.up_notes.setText(f"{u.found} 更新内容\n" + "\n".join("·  " + n for n in u.notes) if u.found and u.notes else "")
+        self.up_card.setVisible(bool(self.up_notes.text())); seen = dict(u.lines)
+        for n, (a, b) in self.up_lines.items():
+            b.setText("—" if n not in seen else f"{seen[n]} 毫秒" if seen[n] is not None else "连不上")
+            col = GOLD if n == u.line and seen.get(n) is not None else TEXT; a.setStyleSheet(f"color: {col};")
 
     def page_place(self):
         self.dock = DockPicker(); self.dock.picked.connect(lambda k: self.w.set_dock(k))
@@ -499,7 +544,8 @@ class SettingsWindow(QWidget):
             while len(stops) < 3: stops.append(stops[-1])
             for b, c in zip(self.c_sung, stops): b.set(c)
             self.sp_off.sp.setValue(cfg["offset"]); self.ck_trans.setChecked(cfg["trans"])
-            self.ck_next.setChecked(cfg["show_next"]); self.dock.set(cfg["dock"])
+            self.ck_next.setChecked(cfg["show_next"]); self.ck_follow.setChecked(cfg["follow_app"]); self.ck_update.setChecked(cfg["auto_update"])
+            self.ck_pause.setChecked(cfg["pause_hide"]); self.sp_pause.sp.setValue(cfg["pause_secs"]); self.dock.set(cfg["dock"])
             self.ck_auto.setChecked(cfg["auto_dock"]); self.ck_lock.setChecked(cfg["locked"])
             self.pl_btns.get(cfg["player"], self.pl_btns["auto"]).setChecked(True)
         finally:

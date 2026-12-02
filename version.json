@@ -1,0 +1,26 @@
+{
+ "version": "1.0.1",
+ "date": "2026-12-02",
+ "notes": [
+  "听谁的就先用谁的歌词，新增 QQ 音乐歌词源",
+  "长句自动滚动，不切字",
+  "缺字自动替换为最接近的字体",
+  "随播放器启动和关闭，暂停后倒数并渐隐",
+  "自动更新，自动测速选择下载线路",
+  "修复切换歌词卡顿和暂停后进度跳动"
+ ],
+ "files": {
+  "adapt.py": "c6a4215e213c56fa16901f363a4c54afe38adf4c3327e79c23370ec455ef00e7",
+  "glyphs.py": "fbc1743e855475dace5ea389034728a4d2b2fb33e6c26cf1cd20d08d09a85524",
+  "icon.ico": "814d3cde5c66ed15b1972b117e03e898bdddde8ba34d3a02d6c89966bdf91e1a",
+  "icons.py": "2b664718d1a4a753699e5aa6ec7145a70772d051cc3aae2c638abed4117773fd",
+  "lyric.py": "3b0a5feb98a7fc2765fbf1a9dd8fe0da7f360b2b9205400e18bc7fbd65f2d51f",
+  "players.py": "2d0220800779dc20028b91c8394ae3ce4798039d28f6ba5cf46508237169c633",
+  "qrc.py": "8ff35f07c9b17c5e5b7897c28ae2e13abb5755bb42d02d7028be55c3d3e38ed0",
+  "requirements.txt": "e00db958929f9263917da3178fa795a5d681f62b4fbd657ed8d4fddf9b63be91",
+  "settings.py": "8f753e6b837170cad77401f7562545dc82199613ac8dbbc5626400ce246c4b63",
+  "sources.py": "0872166433a27ba7d78f16e63a329ff7aa2db72eb6b176c87b3b288876ceefe2",
+  "update.py": "6cd85930ad39943e43f703fd4c0b47134353e6aa8b02f37ef7ddc5a5b7f9b735",
+  "watch.py": "d36d729bf67825598165f584c8fd5c1cf43adabab71e5d0ec9958a71b8d3feb9"
+ }
+}

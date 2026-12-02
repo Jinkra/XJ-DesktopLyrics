@@ -38,17 +38,18 @@ def sample(x, y, w, h, holes=()):
     finally:
         g.SelectObject(mdc, old); g.DeleteObject(bmp); g.DeleteDC(mdc); u.ReleaseDC(None, sdc)
     b, cw, ch = bytes(buf), w / gw, h / gh; out = []
+    # 多留半格，避免缩小时把文字边缘混进来
+    spans = [(range(max(0, int(hy / ch - 0.5)), min(gh, int((hy + hh) / ch + 1.5))),
+              max(0, int(hx / cw - 0.5)), min(gw, int((hx + hw) / cw + 1.5))) for hx, hy, hw, hh in holes]
     for r in range(gh):
-        for c in range(gw):
-            l, t = c * cw, r * ch  # 多留半格，避免缩小时把文字边缘混进来
-            if any(l + cw * 1.5 > hx and l - cw * 0.5 < hx + hw and t + ch * 1.5 > hy and t - ch * 0.5 < hy + hh
-                   for hx, hy, hw, hh in holes): continue
-            i = (r * gw + c) * 4; out.append((b[i + 2], b[i + 1], b[i]))
+        skip = [(l, e) for rows, l, e in spans if r in rows]; row = r * gw * 4
+        out += [(b[i + 2], b[i + 1], b[i]) for c in range(gw) if not any(l <= c < e for l, e in skip) for i in (row + c * 4,)]
     return out
 
 
 # ---------------- 颜色 ----------------
 def lin(v): v /= 255; return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+LIN = [lin(v) for v in range(256)]
 def unlin(v): return 255 * (v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055)
 def lum(c): return 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
 def contrast(a, b): a, b = lum(a) + 0.05, lum(b) + 0.05; return max(a, b) / min(a, b)
@@ -90,9 +91,9 @@ def with_contrast(c, bg, ratio, light):
 def analyse(px, old=None):
     """返回 (背景色, 明暗是否杂乱, 用浅色字还是深色字)。old 是上次结果，留出余量避免来回跳。"""
     light = old[2] if old and not old[1] else None
-    n = len(px); ls = [lum(p) for p in px]; m = sum(ls) / n
+    n = len(px); ls = [0.2126 * LIN[r] + 0.7152 * LIN[g] + 0.0722 * LIN[b] for r, g, b in px]; m = sum(ls) / n
     avg = tuple(sum(p[i] for p in px) / n for i in range(3))
-    d = [to_lab((v, v, v))[0] for v in (unlin(l) for l in ls)]; md = sum(d) / n
+    d = [l ** (1 / 3) for l in ls]; md = sum(d) / n
     busy = (sum((v - md) ** 2 for v in d) / n) ** 0.5 > (0.11 if old and old[1] else 0.14)
     if busy: return (26, 26, 30), True, True  # 忽明忽暗：亮色字配深色描边，字实际垫在描边上
     edge = 0.30 if light is None else 0.36 if light else 0.24
