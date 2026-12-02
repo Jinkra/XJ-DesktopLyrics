@@ -2,12 +2,13 @@
 """小金桌面歌词：跟随 QQ 音乐、网易云、酷狗等播放器的桌面歌词，逐字填色。
 设计借鉴 folia-desktop-lyric（MIT）：顶栏控制、主题配色、锁定穿透、记住状态、句间不闪空。"""
 import asyncio, ctypes, json, math, os, re, sys, threading, time, datetime as dt
+from ctypes import wintypes
 from PySide6.QtCore import Qt, QTimer, QPoint, QPointF, QRect, QRectF, QEasingCurve
 from PySide6.QtGui import (QPainter, QColor, QFont, QFontDatabase, QFontMetricsF, QLinearGradient,
                            QPainterPath, QPen, QTransform, QIcon, QPixmap, QAction, QActionGroup, QCursor)
 from PySide6.QtWidgets import QApplication, QWidget, QSystemTrayIcon, QMenu
 from settings import SettingsWindow, style_menu, icon_font
-import icons, players
+import adapt, icons, players
 from sources import fetch_lyrics
 from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as SMTC
 
@@ -82,7 +83,7 @@ def resolve_fonts():  # 没装的字体退回雅黑（需在 QApplication 创建
 
 DEFAULT_CFG = dict(theme="aurora", size=34, offset=0.0, trans=True, locked=False, x=None, y=None,
                    over={}, width=960, radius=20, show_next=True, shadow=False, bold=True, only=False,
-                   dock="float", auto_dock=True, player="auto")
+                   dock="float", auto_dock=True, player="auto", auto_color=True)
 
 def load_cfg():
     try:
@@ -236,6 +237,7 @@ def set_click_through(hwnd, on):
     if new != st:
         u32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new)
 
+u32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 u32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_int] * 4 + [ctypes.c_uint]
 
 def force_topmost(hwnd):
@@ -324,6 +326,9 @@ class LyricWindow(QWidget):
         self.anim_start = 0.0; self.hover = False; self.drag = None; self.peek = False
         self.btn_hover = None; self.buttons = {}
         self.flash_until = 0.0; self.morph = None; self.ghost = Ghost(self); self.press = (1.0, 1.0, 0.0); self.grab_off = 0
+        self.backdrop = None; self.probe = None       # 歌词背后的 (颜色, 是否杂乱, 是否用浅色字) / 待采样区域
+        self.lk = self.lk_from = self.lk_to = None; self.lk_key = None; self.lk_at = 0.0
+        threading.Thread(target=self.watch_backdrop, daemon=True).start()
         self.text_rects = []; self.hover_until = 0.0; self.through = None
         self.ease = QEasingCurve(QEasingCurve.OutCubic)
         self.relayout()
@@ -393,6 +398,44 @@ class LyricWindow(QWidget):
     def geom(self, pt=None):
         scr = QApplication.screenAt(pt or self.geometry().center()) or self.screen()
         return scr.availableGeometry()
+
+    # ---- 自动变色 ----
+    def aim(self):
+        """算出要采样的屏幕区域：文字周围一圈，扣掉文字本身。画面在动时不采。"""
+        self.probe = None
+        if not self.cfg["auto_color"] or not self.text_rects or self.morph or self.drag is not None: return
+        if time.time() - self.anim_start < 0.6 or time.time() < self.flash_until: return
+        if not self.cfg["only"] and self.theme["alpha"] >= 0.85: return  # 卡片基本不透明，主题配色已经合适
+        box = self.text_rects[0]
+        for r in self.text_rects[1:]: box = box.united(r)
+        box = box.adjusted(-36, -20, 36, 20)
+        if not self.cfg["only"]: box = box.intersected(QRectF(self.rect()).adjusted(14, 14, -14, -14))
+        wr = wintypes.RECT(); u32.GetWindowRect(ctypes.c_void_p(int(self.winId())), ctypes.byref(wr))
+        d = self.devicePixelRatioF()
+        self.probe = (round(wr.left + box.x() * d), round(wr.top + box.y() * d), round(box.width() * d), round(box.height() * d),
+                      [((r.x() - box.x()) * d, (r.y() - box.y()) * d, r.width() * d, r.height() * d) for r in self.text_rects])
+
+    def watch_backdrop(self):
+        tick = threading.Event()
+        while not tick.wait(0.35):
+            p, self.probe = self.probe, None
+            if not p or p[2] < 8 or p[3] < 8: continue
+            try: px = adapt.sample(*p)
+            except OSError: continue
+            if not px or len(px) < 40: continue
+            old = self.backdrop; new = adapt.analyse(px, old)
+            if old is None or old[1:] != new[1:] or max(abs(a - b) for a, b in zip(old[0], new[0])) > 10:
+                self.backdrop = new
+
+    def look(self):
+        """当前实际使用的配色：主题经背景调整，变化时渐变过渡。"""
+        base = self.theme; on = self.cfg["auto_color"] and self.backdrop and (self.cfg["only"] or base["alpha"] < 0.85)
+        key = (repr(base), self.backdrop if on else None)
+        if key != self.lk_key:
+            self.lk_from, self.lk_key, self.lk_at = self.lk, key, time.time()
+            self.lk_to = adapt.adapt(base, *self.backdrop) if on else base
+        self.lk = self.lk_to if self.lk_from is None else adapt.mix(self.lk_from, self.lk_to, min(1.0, (time.time() - self.lk_at) / 0.45))
+        return self.lk
 
     def relayout(self, pt=None):
         s, g = self.cfg["size"], self.geom(pt)
@@ -491,6 +534,7 @@ class LyricWindow(QWidget):
     def guard(self):
         """定时抢回最顶层；停靠时跟随分辨率/任务栏变化。自己的菜单弹出时不抢，免得盖住菜单。"""
         if not self.isVisible(): return
+        self.aim()
         if self.drag is None and QApplication.screenAt(self.geometry().center()) is None:
             self.locate()  # 中心不在任何屏幕上（拔掉显示器、改分辨率等）
         if self.drag is None and self.dock != "float":
@@ -617,7 +661,7 @@ class LyricWindow(QWidget):
 
     def paint_content(self, p, card=True):
         p.setRenderHint(QPainter.Antialiasing); p.setRenderHint(QPainter.TextAntialiasing)
-        th, s = self.theme, self.cfg["size"]
+        th, s = self.look(), self.cfg["size"]
         r = QRectF(self.rect()).adjusted(8, 8, -8, -8)
         only = self.cfg["only"]
         self.text_rects = []
@@ -691,7 +735,7 @@ class LyricWindow(QWidget):
 
     def draw_line(self, p, text, y, size, alpha, fill, words=None, now=0.0, color=None, solid=False):
         if not text or alpha <= 0.01: return
-        th = self.theme; size *= th.get("scale", 1.0)
+        th = self.lk; size *= th.get("scale", 1.0)
         f = QFont(th["font"]); f.setPixelSize(max(8, int(size)))
         f.setWeight((QFont.Bold if size >= 24 else QFont.DemiBold) if self.cfg["bold"] and th.get("heavy", True) else QFont.Normal)
         f.setLetterSpacing(QFont.PercentageSpacing, 104)
@@ -713,7 +757,7 @@ class LyricWindow(QWidget):
         hit = path.boundingRect().adjusted(-8, -6, 8, 6); self.text_rects.append(hit)
         p.fillRect(hit, QColor(0, 0, 0, 1))  # 笔画间的全透明像素收不到鼠标，垫一层看不见的底
         if th["alpha"] < 0.5 or self.cfg["shadow"] or self.cfg["only"]:  # 透明背景时加阴影保证可读
-            sh = 255 if sum(th["bg"]) >= 384 else 0  # 浅色主题是深色字，用白色光晕
+            sh = 0 if th.get("light_text", sum(th["bg"]) < 384) else 255  # 浅色主题是深色字，用白色光晕
             for d, sa in ((2.5, 90), (1.2, 120)):
                 p.save(); p.translate(0, d); p.fillPath(path, QColor(sh, sh, sh, int(sa * a))); p.restore()
         def col(c): return QColor(c[0], c[1], c[2], int((c[3] if len(c) > 3 else 255) * a))
@@ -749,14 +793,14 @@ class LyricWindow(QWidget):
         p.save()
         p.setClipRect(QRectF(0, fx, self.width(), soft) if v else QRectF(fx, 0, soft, self.height()))
         g = QLinearGradient(0, fx, 0, fx + soft) if v else QLinearGradient(fx, 0, fx + soft, 0)
-        c = QColor(self.theme["sung"][-1]); c.setAlpha(int(160 * a)); g.setColorAt(0, c)
+        c = QColor(self.lk["sung"][-1]); c.setAlpha(int(160 * a)); g.setColorAt(0, c)
         c2 = QColor(c); c2.setAlpha(0); g.setColorAt(1, c2)
         p.fillPath(path, g)
         p.restore()
 
     def sung_brush(self, x, w, a):
         g = QLinearGradient(0, x, 0, x + max(1, w)) if self.vertical else QLinearGradient(x, 0, x + max(1, w), 0)
-        stops = self.theme["sung"]
+        stops = self.lk["sung"]
         for i, c in enumerate(stops):
             q = QColor(c); q.setAlpha(int(255 * a)); g.setColorAt(i / max(1, len(stops) - 1), q)
         return g

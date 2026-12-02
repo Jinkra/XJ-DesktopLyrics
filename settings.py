@@ -435,6 +435,7 @@ class SettingsWindow(QWidget):
         self.sp_size = Stepper(20, 72, 2, 0, " px", self.call(lambda v: self.w.set_size(int(v))))
         self.ck_bold = Switch(lambda on: self.apply("bold", on))
         self.ck_shadow = Switch(lambda on: self.apply("shadow", on))
+        self.ck_auto_color = Switch(lambda on: self.apply("auto_color", on))
         self.c_unsung = ColorButton("未唱", lambda c: self.apply("unsung", list(c.getRgb()), over=True))
         self.c_sung = [ColorButton(n, lambda c, i=i: self.set_sung(i, c), False)
                        for i, n in enumerate(("已唱 · 起点", "已唱 · 中间", "已唱 · 终点"))]
@@ -446,7 +447,8 @@ class SettingsWindow(QWidget):
             "文字", self.card(("字体", "", self.font_box), ("字号", "也可以在歌词上滚动滚轮", self.sp_size),
                             ("加粗", "自带粗细的艺术字体不受影响", self.ck_bold),
                             ("文字阴影", "背景透明时始终开启", self.ck_shadow)),
-            "颜色", self.card(("已唱", "从左到右的渐变", self.c_sung), ("未唱", "", self.c_unsung),
+            "颜色", self.card(("自动适应背景", "按歌词背后的画面调整深浅，保留主题色调。背景卡片不透明时不需要调整", self.ck_auto_color),
+                            ("已唱", "从左到右的渐变", self.c_sung), ("未唱", "", self.c_unsung),
                             ("下一句", "", self.c_dim), ("翻译", "", self.c_trans)),
             self.card(("恢复当前主题", "清除自定义的颜色、字体、透明度和圆角", reset)))
 
@@ -491,7 +493,7 @@ class SettingsWindow(QWidget):
             self.ck_only.setChecked(cfg["only"]); self.s_alpha.set(round(th["alpha"] * 100)); self.c_bg.set(th["bg"])
             self.s_radius.set(cfg["radius"]); self.s_width.set(cfg["width"])
             self.font_box.setCurrentFont(QFont(th["font"])); self.sp_size.sp.setValue(cfg["size"])
-            self.ck_bold.setChecked(cfg["bold"]); self.ck_shadow.setChecked(cfg["shadow"])
+            self.ck_auto_color.setChecked(cfg["auto_color"]); self.ck_bold.setChecked(cfg["bold"]); self.ck_shadow.setChecked(cfg["shadow"])
             self.c_unsung.set(th["unsung"]); self.c_dim.set(th["dim"]); self.c_trans.set(th["trans"])
             stops = list(th["sung"])
             while len(stops) < 3: stops.append(stops[-1])
