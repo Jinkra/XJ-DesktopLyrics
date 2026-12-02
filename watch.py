@@ -5,7 +5,10 @@ import ctypes, json, os, sys, time
 from ctypes import wintypes as W
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CFG = os.path.join(HERE, "config.json")
+FROZEN = bool(getattr(sys, "frozen", False))  # 是否为独立 exe 版
+# exe 版的设置放在用户目录，升级和重装都不会丢；源码版放在同目录
+DATA = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "XJDesktopLyrics") if FROZEN else HERE
+CFG = os.path.join(DATA, "config.json")
 RUN, NAME = r"Software\Microsoft\Windows\CurrentVersion\Run", "XiaoJinDesktopLyric"
 
 EXES = {
@@ -47,9 +50,14 @@ def pythonw():
     return p if os.path.exists(p) else sys.executable
 
 
+def command(script):
+    if FROZEN: return [sys.executable] + (["--watch"] if script == "watch.py" else [])
+    return [pythonw(), os.path.join(HERE, script)]
+
+
 def spawn(script, *args):
     import subprocess
-    subprocess.Popen([pythonw(), os.path.join(HERE, script), *args], cwd=HERE, close_fds=True,
+    subprocess.Popen([*command(script), *args], cwd=HERE, close_fds=True,
                      creationflags=0x00000008 | 0x00000200)  # 独立进程
 
 
@@ -57,7 +65,7 @@ def autostart(on):
     """登记或删除开机启动项（仅当前用户）。"""
     import winreg
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN) as k:
-        if on: winreg.SetValueEx(k, NAME, 0, winreg.REG_SZ, f'"{pythonw()}" "{os.path.join(HERE, "watch.py")}"')
+        if on: winreg.SetValueEx(k, NAME, 0, winreg.REG_SZ, " ".join(a if a.startswith("--") else f'"{a}"' for a in command("watch.py")))
         else:
             try: winreg.DeleteValue(k, NAME)
             except FileNotFoundError: pass

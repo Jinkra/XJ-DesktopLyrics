@@ -5,9 +5,9 @@
 之后：git commit，git tag v1.2.0，git push origin main v1.2.0
 文件校验值取自 git 暂存区，与 GitHub 上下载到的内容逐字节一致（不受本机换行符影响）。"""
 import hashlib, json, subprocess, sys, time
-import update
+import launcher, update
 
-SKIP = {"release.py"}
+SKIP = {"release.py", "build.py", "launcher.py"}
 
 
 def git(*a): return subprocess.run(["git", *a], cwd=update.HERE, capture_output=True, check=True).stdout
@@ -20,7 +20,7 @@ def main():
     names = [n for n in git("-c", "core.quotepath=false", "ls-files").decode("utf-8").splitlines()
              if "/" not in n and n not in SKIP and (n.endswith(".py") or n in ("requirements.txt", "icon.ico"))]
     files = {n: hashlib.sha256(git("show", f":{n}")).hexdigest() for n in sorted(names)}
-    m = update.check_manifest({"version": version, "date": time.strftime("%Y-%m-%d"), "notes": notes, "files": files})
+    m = update.check_manifest({"version": version, "date": time.strftime("%Y-%m-%d"), "notes": notes, "runtime": launcher.RUNTIME, "files": files})
     with open("version.json", "w", encoding="utf-8", newline="\n") as f: json.dump(m, f, ensure_ascii=False, indent=1); f.write("\n")
     git("add", "version.json"); print(f"version.json 已生成：{version}，{len(files)} 个文件")
 

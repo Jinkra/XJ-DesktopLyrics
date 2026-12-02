@@ -154,8 +154,10 @@ def stage(m, lines, root=HERE, progress=lambda i, n: None, trial=True):
             progress(i, len(files))
     with open(os.path.join(new, "version.json"), "w", encoding="utf-8") as o: json.dump(m, o, ensure_ascii=False, indent=1)
     if trial:
-        if files.get("requirements.txt") != current(root)["files"].get("requirements.txt"): install_deps(os.path.join(new, "requirements.txt"))
-        if not quiet([python(), "-B", "lyric.py", "--selfcheck"], new, 90): raise UpdateError("新版本试运行没有通过，已放弃")
+        if watch.FROZEN: check = [sys.executable, "--app", new, "--selfcheck"]
+        else: check = [python(), "-B", "lyric.py", "--selfcheck"]
+        if not watch.FROZEN and files.get("requirements.txt") != current(root)["files"].get("requirements.txt"): install_deps(os.path.join(new, "requirements.txt"))
+        if not quiet(check, new, 90): raise UpdateError("新版本试运行没有通过，已放弃")
     with open(os.path.join(box, "ready"), "w") as o: o.write(m["version"])
 
 
@@ -204,6 +206,7 @@ class Updater:
     def __init__(self, auto=lambda: True, root=HERE):
         self.auto, self.root = auto, root
         self.busy, self.text, self.notes, self.found = False, "", [], None
+        self.page = ""  # 需要手动下载安装包时的网页
         self.lines = {}; self.line = ""; self.ready = pending(root); self.fresh = False  # fresh：刚准备好，待提示
         self.source_tree = os.path.isdir(os.path.join(root, ".git"))
 
@@ -227,6 +230,9 @@ class Updater:
             self.text = "正在检查更新…"; m = latest(); mine = current(self.root)["version"]
             if ver(m["version"]) <= ver(mine): self.text = "已经是最新版本"; self.found = None; return
             self.found, self.notes = m["version"], [str(n)[:200] for n in m.get("notes", [])][:12]
+            if watch.FROZEN and m.get("runtime", 1) > getattr(sys, "xj_runtime", 1):  # 依赖库有变化，只换代码不够
+                self.page = f"https://github.com/{REPO}/releases/tag/v{self.found}"
+                self.text = f"新版本 {self.found} 需要重新下载安装包，设置会保留"; return
             if self.source_tree:
                 self.text = f"发现新版本 {self.found}。当前是 Git 源码文件夹，请用 git pull 更新"; return
             self.text = "正在测速，选择最快的线路…"; self.lines = {}

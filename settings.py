@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """小金桌面歌词 - 设置窗口与菜单样式：改动实时生效并自动保存。"""
 import ctypes, time
-from PySide6.QtCore import Qt, QSize, QRectF, QPointF, QTimer, QVariantAnimation, QEasingCurve, Signal
-from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetricsF, QPainter, QPainterPath, QPen,
+from PySide6.QtCore import Qt, QUrl, QSize, QRectF, QPointF, QTimer, QVariantAnimation, QEasingCurve, Signal
+from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetricsF, QPainter, QPainterPath, QPen, QDesktopServices,
                            QLinearGradient, QTransform)
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QSlider,
                                QDoubleSpinBox, QFontComboBox, QColorDialog, QFrame, QButtonGroup,
@@ -364,7 +364,7 @@ class SettingsWindow(QWidget):
         state = f"{pl.name} · {'播放中' if pl.playing else '已暂停'}" if pl.name else "播放中" if pl.playing else "已暂停"
         self.now_player.setText(
             "还没有检测到播放器。打开播放器放一首歌试试。" if not pl.name else
-            f"正在跟随{pl.name}。它不提供播放进度，由本软件计时：换歌时自动归零，拖动进度条后请用右键菜单的「歌词偏移」校准。" if pl.local else
+            f"正在跟随{pl.name}。它不提供播放进度，由本软件计时：换歌时自动归零，拖动进度条后请用右键菜单的「校准这首歌」。" if pl.local else
             f"正在跟随{pl.name}，进度与播放器同步。")
         self.song.setText(f"{state}\n{f.elidedText(pl.title, Qt.ElideRight, 160)}" if pl.title else "等待播放")
 
@@ -466,7 +466,7 @@ class SettingsWindow(QWidget):
         self.ck_pause = Switch(lambda on: self.apply("pause_hide", on))
         self.sp_pause = Stepper(1, 600, 1, 0, " 秒", lambda v: self.apply("pause_secs", int(v)))
         self.src_text = label("", "sub"); self.src_text.setWordWrap(True)
-        return self.page(self.src_text, "同步", self.card(("歌词偏移", "正数提前，负数延后", self.sp_off)),
+        return self.page(self.src_text, "同步", self.card(("整体偏移", "对所有歌曲生效，正数提前，负数延后。只想调一首歌时，用右键菜单的「校准这首歌」", self.sp_off)),
                          "显示", self.card(("翻译", "外文歌有翻译时显示", self.ck_trans), ("下一句", "", self.ck_next)),
                          "暂停时", self.card(("暂停后渐隐", "先提示并倒数 5 秒，再渐隐；继续播放时重新显示", self.ck_pause),
                                            ("等待时间", "", self.sp_pause)))
@@ -508,13 +508,14 @@ class SettingsWindow(QWidget):
         u = self.w.updater
         if not u: return
         if u.ready: u.install_now()
+        elif u.page: QDesktopServices.openUrl(QUrl(u.page))
         else: u.check()
 
     def show_update(self):
         u = self.w.updater
         if not u: return
         self.up_text.setText(u.text or (f"新版本 {u.ready} 已准备好，退出后自动安装" if u.ready else "")); self.up_text.setVisible(bool(self.up_text.text()))
-        self.up_btn.setText("重启并安装" if u.ready else "检查更新"); self.up_btn.setEnabled(not u.busy); self.up_test.setEnabled(not u.busy)
+        self.up_btn.setText("重启并安装" if u.ready else "打开下载页" if u.page else "检查更新"); self.up_btn.setEnabled(not u.busy); self.up_test.setEnabled(not u.busy)
         self.up_notes.setText(f"{u.found} 更新内容\n" + "\n".join("·  " + n for n in u.notes) if u.found and u.notes else "")
         self.up_card.setVisible(bool(self.up_notes.text())); seen = dict(u.lines)
         for n, (a, b) in self.up_lines.items():

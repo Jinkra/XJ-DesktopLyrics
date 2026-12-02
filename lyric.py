@@ -15,7 +15,7 @@ from sources import fetch_lyrics
 from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as SMTC
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CFG_PATH = os.path.join(HERE, "config.json")
+CFG_PATH = watch.CFG
 settings_win = None
 
 # ---------------- 主题 ----------------
@@ -86,7 +86,7 @@ def resolve_fonts():  # 没装的字体退回雅黑（需在 QApplication 创建
 DEFAULT_CFG = dict(theme="aurora", size=34, offset=0.0, trans=True, locked=False, x=None, y=None,
                    over={}, width=640, radius=20, show_next=True, shadow=False, bold=True, only=False,
                    dock="float", auto_dock=True, player="auto", auto_color=True,
-                   follow_app=True, pause_hide=True, pause_secs=5, auto_update=True, rev=2)
+                   follow_app=True, pause_hide=True, pause_secs=5, auto_update=True, rev=2, song_offsets={})
 
 def load_cfg():
     try:
@@ -102,6 +102,7 @@ def load_cfg():
         return dict(DEFAULT_CFG)
 
 def save_cfg(cfg):
+    os.makedirs(os.path.dirname(CFG_PATH), exist_ok=True)
     with open(CFG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=1)
 
@@ -117,7 +118,7 @@ class Player:
         self.title = self.artist = ""
         self.anchor = (0.0, time.time(), False)  # (进度, 本地时刻, 是否播放[, 显示落后量])，整体替换保证线程安全
         self.timeline = None; self.lost_at = None
-        self.session = None; self.loop = None; self.hwnd = None; self.album = ""
+        self.session = None; self.loop = None; self.hwnd = None; self.album = ""; self.length = 0.0  # 歌曲时长，未知为 0
         self.want = "auto"; self.source = None        # 指定的 / 当前跟随的播放器
         self.local = False; self.loop_len = 0.0       # 是否自己计时；歌曲时长（用于单曲循环归零）
         self.song_id = None; self.ne_log = None; self.titles = None
@@ -164,7 +165,7 @@ class Player:
         if key in titled:  # 没有系统媒体会话：窗口标题 + 自己计时
             self.session = None; self.hwnd, title, artist, playing = titled[key]
             if key == "netease" and log.song and (not log.name or norm(log.name) == norm(title)):
-                return self.exact(title, artist, playing, log.now(), log.song)
+                return self.exact(title, artist, playing, log.now(), log.song, log.duration)
             return self.sync(title, artist, playing, 0.0, NEVER, 0.0)
         x = found[key]
         if status[key] in (0, 3): return self.lost(self.STOP_GRACE if status[key] == 3 else self.GRACE)
@@ -174,14 +175,14 @@ class Player:
         if key == "netease":
             # 日志里的歌和系统上报的是同一首才采用
             if log.song and (not log.name or norm(log.name) == norm(p.title)):
-                return self.exact(p.title, p.artist, playing and log.playing, log.now(), log.song)
+                return self.exact(p.title, p.artist, playing and log.playing, log.now(), log.song, log.duration)
         self.album = p.album_title or "" if hasattr(p, "album_title") else ""
         self.sync(p.title, p.artist, playing, t.position.total_seconds(), t.last_updated_time,
                   t.end_time.total_seconds())
 
-    def exact(self, title, artist, playing, pos, song_id):
+    def exact(self, title, artist, playing, pos, song_id, length=0.0):
         self.lost_at = None; self.timeline = None; self.local = False
-        self.put(pos, playing, (title, artist) == (self.title, self.artist))
+        self.put(pos, playing, (title, artist) == (self.title, self.artist)); self.length = length
         self.song_id = song_id; self.title, self.artist = title, artist
 
     SMALL = 2.5  # 小于这个秒数的偏差算校准，平滑处理；更大的算拖动进度
@@ -216,13 +217,14 @@ class Player:
         if updated.year < 2000 or age < 0: age = 0.0
         new_song = (title, artist) != (self.title, self.artist)
         self.local = updated.year < 2000 and pos == 0 and end == 0  # 播放器不上报进度
-        if new_song: self.loop_len = 0.0
+        if new_song: self.loop_len = self.length = 0.0
         if self.local:
             if new_song: cur = 0.0
             elif playing and self.loop_len > 10 and cur > self.loop_len + 1: cur -= self.loop_len  # 单曲循环
         elif (pos, updated) != self.timeline:
             cur = pos + (age if playing else 0)
             if end > 0: cur = min(cur, end)
+            if not new_song or pos < 3 or not self.title: self.length = end
             if new_song and self.title and self.timeline and pos > 3: cur = 0.0  # 刚切歌时上报的还是上一首的进度
         elif new_song and not (pos < 3 and age < 3):
             cur = 0.0  # 歌名先变、进度还没上报
@@ -636,10 +638,14 @@ class LyricWindow(QWidget):
         return 8 + self.BAR + c
 
     def now(self):
-        return self.player.now() + self.cfg["offset"] + 0.1
+        return self.player.now() + self.cfg["offset"] + self.song_off() + 0.1
 
     def _load(self, key, song_id):
-        res = fetch_lyrics(*key, song_id, self.player.source, self.player.album)  # 听谁的就先用谁的歌词
+        pl = self.player; hold = threading.Event()
+        for _ in range(12):  # 换歌后时长会晚一点上报，等它来了才能选对版本
+            if pl.length or pl.local or not pl.playing: break
+            hold.wait(0.1)
+        res = fetch_lyrics(*key, song_id, pl.source, pl.album, pl.length)  # 听谁的就先用谁的歌词
         if key == self.key and song_id == self.song_id:
             self.lines = res or "none"; self.player.loop_len = getattr(res, "duration", 0.0)
 
@@ -1013,14 +1019,23 @@ class LyricWindow(QWidget):
     def set_player(self, k):
         self.cfg["player"] = self.player.want = k; save_cfg(self.cfg)
 
+    def song_key(self): return f"{norm(self.player.title)}|{norm(self.player.artist)}"
+
+    def song_off(self): return self.cfg["song_offsets"].get(self.song_key(), 0.0)
+
     def nudge(self, d):
-        if self.player.local and self.player.title:  # 自己计时的播放器只校准这一首
-            self.player.shift(d)
-            tray.showMessage("歌词校准", f"这首歌{'提前' if d > 0 else '延后'} {abs(d):.1f} 秒", QSystemTrayIcon.NoIcon, 1200)
-            return
-        self.cfg["offset"] = round(self.cfg["offset"] + d, 2); save_cfg(self.cfg)
-        if settings_win: settings_win.load()
-        tray.showMessage("歌词偏移", f"当前偏移 {self.cfg['offset']:+.1f} 秒", QSystemTrayIcon.NoIcon, 1200)
+        """校准当前这首歌，不影响其他歌；d 为 None 时恢复。"""
+        if not self.player.title: return
+        self.poke()
+        if self.player.local and d is not None:  # 自己计时的播放器每次误差都不同，只校准这一次
+            self.player.shift(d); text = f"这首歌{'提前' if d > 0 else '延后'} {abs(d):.1f} 秒"
+        else:
+            off, box, k = round(self.song_off() + d, 2) if d is not None else 0.0, self.cfg["song_offsets"], self.song_key()
+            box.pop(k, None)
+            if off: box[k] = off
+            while len(box) > 1000: box.pop(next(iter(box)))
+            save_cfg(self.cfg); text = f"这首歌{'提前' if off > 0 else '延后'} {abs(off):.1f} 秒，已记住" if off else "这首歌已恢复原来的时间"
+        tray.showMessage("歌词校准", text, QSystemTrayIcon.NoIcon, 1200)
 
 
 def single_instance():
@@ -1055,12 +1070,9 @@ def build_menu(w, cfg):
     for k, t in THEMES.items():
         a = QAction(t["name"], tm, checkable=True); a.setData(k)
         a.triggered.connect(lambda _=False, k=k: w.set_theme(k)); theme_group.addAction(a); tm.addAction(a)
-    om = menu.addMenu("歌词偏移"); style_menu(om)
-    om.addAction("提前 0.5 秒", lambda: w.nudge(+0.5)); om.addAction("延后 0.5 秒", lambda: w.nudge(-0.5))
-    def reset_offset():
-        cfg["offset"] = 0.0; save_cfg(cfg)
-        if settings_win: settings_win.load()
-    om.addAction("重置", reset_offset)
+    om = menu.addMenu("校准这首歌"); style_menu(om)
+    for text, d in (("提前 0.2 秒", 0.2), ("提前 1 秒", 1.0), ("延后 0.2 秒", -0.2), ("延后 1 秒", -1.0), ("恢复", None)):
+        om.addAction(text, lambda d=d: w.nudge(d))
     om.addSeparator(); again = om.addAction("从头计时", w.player.restart)
     menu.addAction("设置", lambda: open_settings())
     menu.addSeparator(); menu.addAction("退出", QApplication.quit)

@@ -177,6 +177,12 @@ def qq_search(q):
         d = requests.get("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg", params={"key": key, "format": "json"},
                          headers=QQ_HEAD, timeout=6).json()
         out += [(x["name"], x["singer"], 0, (int(x["id"]), x["mid"])) for x in ((d.get("data") or {}).get("song") or {}).get("itemlist", [])]
+    try:  # 这个入口不带时长和专辑，用歌曲 ID 补上
+        ids = [x[3][0] for x in out]
+        info = {t["id"]: t for t in qq_call("music.trackInfo.UniformRuleCtrl", "CgiGetTrackInfo",
+                                            {"ids": ids, "types": [0] * len(ids)})["tracks"]} if ids else {}
+        out = [(n, a, info[r[0]]["interval"], r, info[r[0]]["album"]["name"]) if r[0] in info else (n, a, d, r) for n, a, d, r in out]
+    except (KeyError, TypeError, ValueError, requests.RequestException): pass
     return out
 
 
@@ -216,31 +222,37 @@ def order(prefer):
     return [first] + [k for k in ("qq", "netease", "kugou", "lrclib") if k != first]
 
 
-def fetch_lyrics(title, artist, netease_id=None, prefer=None, album=""):
-    """prefer 为正在使用的播放器或指定的来源。逐个来源查找，先要准确匹配，再接受只有歌名相同的。
-    网易云播放时已知歌曲 ID，直接取词。"""
+def fetch_lyrics(title, artist, netease_id=None, prefer=None, album="", length=0.0):
+    """prefer 为正在使用的播放器。逐个来源查找，按可靠程度分三档：
+    歌名歌手对且时长一致 → 歌名歌手对但时长不同（多半是另一个版本，时间会偏）→ 只有歌名相同。
+    length 为歌曲实际时长（秒），未知为 0。网易云播放时已知歌曲 ID，直接取词。"""
     seq = order(prefer)
     if netease_id and seq[0] == "netease":
         try:
             got = ne_lyric(netease_id); got = got and clean(got, title, artist)
-            if got: got.source = "网易云音乐"; return got
+            if got: got.source = "网易云音乐"; got.duration = length; return got
         except Exception as e: print("163 id:", e)
     who = re.sub(r"[(（].*?[)）]", "", re.split(r"[、/&,;]", artist or "")[0]).strip()  # 歌手名里的括号会让搜索落空
-    asks, spare = list(dict.fromkeys([f"{title} {who}".strip(), title])), []
+    asks, other, spare = list(dict.fromkeys([f"{title} {who}".strip(), title])), [], []
     for name, search, load in (SOURCES[k] for k in seq):
         for q in asks:  # 先搜「歌名 歌手」，没有准确匹配再只搜歌名
-            try:
-                hits = [(score(title, artist, t, a), bool(album and more and norm(more[0]) == norm(album)), -i, d, ref)
-                        for i, (t, a, d, ref, *more) in enumerate(search(q))]
+            try: found = search(q)
             except Exception as e:
                 print(name, e); continue
-            hits.sort(key=lambda h: h[:3], reverse=True)  # 同名歌曲有多个版本时，专辑相同的优先
-            spare += [(name, load, h[3], h[4]) for h in hits if h[0] == 1][:1]
-            for h in [h for h in hits if h[0] >= 2][:3]:
-                got = attempt(name, load, h[3], h[4], title, artist)
+            hits = []
+            for i, (t, a, d, ref, *more) in enumerate(found):
+                sc = score(title, artist, t, a); off = abs(d - length) if d and length else None
+                # 同名歌曲有多个版本时，依次看时长、专辑
+                if sc: hits.append((sc, off is not None and off <= 1.5, bool(album and more and norm(more[0]) == norm(album)), -i, off, d, ref))
+            hits.sort(key=lambda h: h[:4], reverse=True)
+            good = [h for h in hits if h[0] >= 2 and (h[4] is None or h[4] <= 3)]
+            other += [(h[4], name, load, h[5], h[6]) for h in hits if h[0] >= 2 and h not in good][:2]
+            spare += [(h[4] if h[4] is not None else 99, name, load, h[5], h[6]) for h in hits if h[0] == 1 and (h[4] is None or h[4] <= 3)][:1]
+            for h in good[:3]:
+                got = attempt(name, load, h[5], h[6], title, artist)
                 if got: return got
-            if any(h[0] == 3 for h in hits): break  # 找到了这首歌，只是没有歌词
-    for item in spare:
+            if any(h[0] == 3 for h in good): break  # 找到了这首歌，只是没有歌词
+    for _, *item in sorted(other, key=lambda o: o[0]) + sorted(spare, key=lambda o: o[0]):
         got = attempt(*item, title, artist)
         if got: return got
     return None
