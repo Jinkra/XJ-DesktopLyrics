@@ -14,6 +14,16 @@ NO_STD = {"tkinter", "_tkinter", "turtle", "turtledemo", "idlelib", "lib2to3", "
 def run(*a, **k): print(">", " ".join(map(str, a))[:200], flush=True); subprocess.run(a, check=True, **k)
 
 
+def system_swift(app):
+    """打包工具会删掉系统 Swift 库的查找路径，改成直接指向系统位置，否则 Intel 版的 CoreMedia 无法加载。"""
+    for d, _, names in os.walk(os.path.join(app, "Contents")):
+        for n in names:
+            p = os.path.join(d, n)
+            if not n.endswith((".so", ".dylib")) or os.path.islink(p): continue
+            deps = {l.split()[0] for l in subprocess.run(["otool", "-L", p], check=True, capture_output=True, text=True).stdout.splitlines() if l.strip().startswith("@rpath/libswift")}
+            for x in sorted(deps): run("install_name_tool", "-change", x, "/usr/lib/swift/" + os.path.basename(x), p)
+
+
 def main():
     if sys.platform != "darwin": sys.exit("只能在 Mac 上打包")
     dev = "--dev" in sys.argv; blob = (lambda n: open(os.path.join(ROOT, n), "rb").read()) if dev else (lambda n: release.git("show", f":{n}"))
@@ -58,6 +68,7 @@ def main():
                 NSHighResolutionCapable=True, NSScreenCaptureUsageDescription="用于听音校准歌词和自动变色，内容只在本机计算", CFBundleDevelopmentRegion="zh_CN", NSHumanReadableCopyright="Jinkra")
     info.pop("LSBackgroundOnly", None)
     with open(plist, "wb") as f: plistlib.dump(info, f)
+    system_swift(app)
     run("codesign", "--force", "--deep", "--sign", "-", app); run("codesign", "--verify", "--deep", "--strict", app)
     with tempfile.TemporaryDirectory() as t:  # 试运行，用临时副本，避免写进 .app
         shutil.copytree(seed, os.path.join(t, "app"))
