@@ -77,20 +77,17 @@ if M:
     check("字体", fonts)
 
     def shapes():
-        """歌词用的是字形轮廓，不是普通文字绘制：确认每个主题真的用了自己的字体。"""
-        from PySide6.QtGui import QFont, QPainterPath, QRawFont; from PySide6.QtCore import QPointF; G = M.glyphs; lost = []
-        for n in ("PingFang SC", "PingFang TC", "Hiragino Sans GB", "Heiti SC", "STHeiti", "Songti SC", "Kaiti SC", "Yuanti SC"):
-            f = G.make_font(n, QFont.Bold); p = QPainterPath(); p.addText(QPointF(0, 0), f, "句"); r = G.Face.get(n).raw; g = r.glyphIndexesForString("句")
-            say("  字体", n, QFontDatabase.hasFamily(n), "| 实际", QFontInfo(f).family(), r.familyName(), r.styleName(), "| 支持", r.supportsCharacter(ord("句")), list(g),
-                "| 轮廓点", [r.pathForGlyph(x).elementCount() for x in g], p.elementCount(), "| 采用", G.Face.get(n).has("句"))
-        for t in M.lyric.THEMES.values():
-            for wt in (QFont.Normal, QFont.DemiBold, QFont.Bold):
-                got = {c: G.Kit.get(t["font"], wt).pick(c).font.family() for c in "下句歌词风我"}
-                if set(got.values()) != {t["font"]}: lost.append((t["name"], t["font"], int(wt), got))
-        pix = next((t["font"] for t in M.lyric.THEMES.values() if "Pixel" in t["font"]), None)
-        def outline(n): p = QPainterPath(); p.addText(QPointF(0, 0), G.make_font(n, QFont.Bold), "句歌"); return p.elementCount(), round(p.boundingRect().width(), 1)
-        same = sorted({t["name"] for t in M.lyric.THEMES.values() if pix and t["font"] != pix and outline(t["font"]) == outline(pix)})
-        assert not lost and not same, f"换了字体 {lost[:6]}；画成像素字 {same}"
+        """歌词是按字形轮廓填色的：笔画重叠处不能被挖空。同一个字与系统直接画出来的比较。"""
+        from PySide6.QtGui import QColor, QFont, QImage, QPainter; from PySide6.QtCore import Qt; G = M.glyphs; out = []; text = "下句歌词我想起花瓣"
+        for n in sorted({t["font"] for t in M.lyric.THEMES.values()}):
+            a, b = (QImage(1000, 130, QImage.Format_Grayscale8) for _ in "ab"); f = G.make_font(n, QFont.Normal)
+            for im, own in ((a, True), (b, False)):
+                im.fill(0); q = QPainter(im); q.setRenderHint(QPainter.Antialiasing); q.translate(10, 95)
+                if own: q.fillPath(G.Kit.get(n, QFont.Normal).main.outline(text), QColor("white"))
+                else: q.setPen(QColor("white")); q.setFont(f); q.drawText(0, 0, text)
+                q.end()
+            a.save(os.path.join(OUT, f"glyph-{n}.png")); out.append((n, round(sum(bytes(a.constBits())) / max(1, sum(bytes(b.constBits()))), 2)))
+        assert all(0.88 < r < 1.15 for _, r in out), out; return str(out)
     check("歌词字形", shapes)
 
     def window():

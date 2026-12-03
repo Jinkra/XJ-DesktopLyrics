@@ -100,6 +100,17 @@ BUNDLED = {  # 主题原来的字体: (内置字体文件, 大小补偿；None �
     "Oz焦糖下午茶": ("ZCOOLKuaiLe-Regular.ttf", 1.0), "庞门正道真贵楷体": ("MaShanZheng-Regular.ttf", 1.15)}
 swap(glyphs, CANDIDATES=("PingFang SC", "PingFang TC", "Hiragino Sans GB", "Hiragino Sans", "Apple SD Gothic Neo", "Songti SC", "Songti TC",
                          "Hiragino Mincho ProN", "Kaiti SC", "Kaiti TC", "Yuanti SC", "Xingkai SC", "Helvetica Neue", "Apple Symbols", *glyphs.CANDIDATES))
+_outline = glyphs.Sub.outline
+
+
+def outline(self, text):
+    """macOS 15 的苹方笔画互相重叠，按默认的奇偶规则填色会把重叠处挖空，看起来像一个个格子。"""
+    p = _outline(self, text)
+    if self.extra < 0.6: p.setFillRule(Qt.WindingFill)  # 加粗过的已经合并，没有重叠
+    return p
+
+
+swap(glyphs.Sub, outline=outline)
 UI = '"PingFang SC"'
 swap(settings, QSS=settings.QSS.replace(settings.UI_FONT, UI), MENU_QSS=settings.MENU_QSS.replace(settings.UI_FONT, UI))
 ICON_FONT = "XJ Icons"
