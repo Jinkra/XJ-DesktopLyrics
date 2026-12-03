@@ -61,7 +61,11 @@ def main():
     run("codesign", "--force", "--deep", "--sign", "-", app); run("codesign", "--verify", "--deep", "--strict", app)
     with tempfile.TemporaryDirectory() as t:  # 试运行，用临时副本，避免写进 .app
         shutil.copytree(seed, os.path.join(t, "app"))
-        run(os.path.join(app, "Contents", "MacOS", NAME), "--app", os.path.join(t, "app"), "--selfcheck")
+        home = os.path.join(t, "home"); os.makedirs(home); err = os.path.join(home, "Library", "Application Support", "XJDesktopLyrics", "error.log")
+        try: run(os.path.join(app, "Contents", "MacOS", NAME), "--app", os.path.join(t, "app"), "--selfcheck", env={**os.environ, "HOME": home})
+        except subprocess.CalledProcessError:
+            if os.path.exists(err): print(open(err, encoding="utf-8").read(), flush=True)
+            sys.exit("打包好的软件试运行失败")
 
     dist = os.path.join(ROOT, "dist"); os.makedirs(dist, exist_ok=True)
     dmg = os.path.join(dist, f"XJ-DesktopLyrics-{v}-mac-{'apple' if arch == 'arm64' else 'intel'}.dmg")
