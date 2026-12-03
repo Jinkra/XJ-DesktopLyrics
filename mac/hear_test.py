@@ -77,9 +77,10 @@ def truth():
 
 
 for name, start, report in (("只报整秒，实际多 0.9 秒", 10.9, 10), ("上报慢了 1.3 秒", 20.3, 19), ("上报快了 0.8 秒", 15.2, 16), ("从头播放", 0, 0)):
-    play(fake, wav, start, report, "测试" + name, "测试", 110, pos); begin = time.time(); first = None
+    turn = p.turn; play(fake, wav, start, report, "测试" + name, "测试", 110, pos); begin = time.time(); first = None
     while time.time() - begin < 80:
         time.sleep(0.5)
+        if p.turn == turn: continue  # 还是上一首
         if first is None and p.steady and time.time() - begin > 4: first = p.raw() - truth()
         if p.aligned: break
     if first is None:  # 分清是系统没有给，还是软件没有读到
