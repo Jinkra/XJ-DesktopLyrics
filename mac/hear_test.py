@@ -16,14 +16,20 @@ def voice(text, name):
     p = os.path.join(TMP, "v"); subprocess.run(["say", *(["-v", name] if name else []), "-o", p + ".aiff", text], check=True)
     subprocess.run(["afconvert", "-f", "WAVE", "-d", f"LEI16@{SR}", "-c", "1", p + ".aiff", p + ".wav"], check=True)
     with wave.open(p + ".wav") as w: x = np.frombuffer(w.readframes(w.getnframes()), np.int16) / 32768
-    loud = np.abs(x) > 0.05 * np.abs(x).max(); i = np.flatnonzero(loud); return x[i[0]:i[-1]]
+    loud = np.abs(x) > 0.05 * np.abs(x).max(); i = np.flatnonzero(loud); return x[i[0]:i[-1]] if len(x) and x.any() else x[:0]
 
 
 def song():
     """人声在中间，鼓在固定节拍上，和弦分在左右。返回 (文件, 歌词)。"""
-    names = subprocess.run(["say", "-v", "?"], capture_output=True, text=True).stdout; zh = next((l.split("  ")[0].strip() for l in names.splitlines() if "zh_CN" in l), None)
-    texts = list("春风吹过山河你我看花开落天明月光照") if zh else "sun moon day night love star blue rain time home light dream road song heart sky".split()
-    say("人声", zh or "系统默认"); clips = [voice(t, zh) for t in texts]; n = SR * 110; mid, l, r = np.zeros(n), np.zeros(n), np.zeros(n)
+    rows = [l.split("#")[0].rsplit(None, 1) for l in subprocess.run(["say", "-v", "?"], capture_output=True, text=True).stdout.splitlines()]
+    zh = list("春风吹过山河你我看花开落天明月光照"); en = "sun moon day night love star blue rain time home light dream road song heart sky".split()
+    picks = [(n, zh) for n, c in rows if c == "zh_CN"] + [(n, en) for n in ("Samantha", "Alex", "Daniel", "Fred", "Albert", "Kathy", "")]
+    for name, texts in picks:  # 列出来的语音不一定装了
+        try: clips = [voice(t, name) for t in texts]
+        except subprocess.CalledProcessError: continue
+        if all(len(c) > SR * 0.05 for c in clips): break
+    else: say("失败 | 没有能用的语音"); os._exit(1)
+    say("人声", name or "系统默认"); n = SR * 110; mid, l, r = np.zeros(n), np.zeros(n), np.zeros(n)
     lines, t = [], 4.0
     while t < 104:
         words = []
