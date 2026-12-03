@@ -75,6 +75,8 @@ pip install -r requirements.txt
 
 </details>
 
+Mac 版见下方「[Mac 版](#mac-版)」。
+
 ## 使用
 
 | 操作 | 方法 |
@@ -148,6 +150,45 @@ pip install -r requirements.txt
 
 字体里没有的字（常见于繁体、日文、韩文），会从已安装的字体中挑选字形和笔画粗细最接近的来补，并对齐大小和粗细。
 
+## Mac 版
+
+界面、主题和歌词来源与 Windows 版相同，需要 macOS 13 或更高版本。在 [发布页](https://github.com/Jinkra/XJ-DesktopLyrics/releases/latest) 下载 `.dmg`：Apple 芯片选 `apple`，Intel 芯片选 `intel`。打开后把软件拖进「应用程序」。
+
+软件没有购买苹果开发者签名。首次打开被拦下时，到 系统设置 → 隐私与安全性 里点「仍要打开」。
+
+与 Windows 版的区别：
+
+- **主题字体**：内置 [得意黑](https://github.com/atelier-anchor/smiley-sans)、[缝合像素](https://github.com/TakWolf/fusion-pixel-font)、志莽行书、马善政楷书、龙藏、站酷快乐体和站酷庆科黄油体（均为 SIL OFL 1.1 许可），其余用系统字体。已安装主题原来的字体时优先用原字体。
+- **播放进度**：所有播放器都从系统的「正在播放」读取。控制中心里看不到的歌，本软件也读不到。
+- **歌词缓存**：找到的准确歌词存在本机（最多 1000 首），再听时直接使用，不必联网。没找到时会自动重试。
+- **听音校准**：QQ 音乐只上报整秒进度，歌词会有不到一秒的偏差。在 设置 → 歌词 里打开后，软件会听一小段播放器的声音，和歌词时间比对后自动对准，有把握才调整。需要「屏幕录制」权限，默认关闭。声音只在本机内存里计算，不保存、不上传；本机只留最近的校准结果和强弱曲线，还原不出声音。
+- **多个播放器**：系统只提供当前这一个，固定播放器时只在它成为当前播放器后才有歌词。
+- **菜单栏图标**：单击弹出菜单，设置在菜单里。
+- **自动变色**：默认关闭。打开时需要「屏幕录制」权限，只用来读取歌词背后的颜色。没有权限时使用主题原配色。
+- **随播放器启动**：使用登录启动项 `~/Library/LaunchAgents/com.jinkra.xjdesktoplyrics.watch.plist`，在设置里关闭后删除。
+- **设置位置**：`~/Library/Application Support/XJDesktopLyrics`，更新下载的代码也在这里，`.app` 本身不会被改动。
+
+<details>
+<summary>从源码运行和发布</summary>
+
+```bash
+python3.12 -m pip install -r mac/requirements.txt
+python3.12 mac/main.py
+```
+
+两个平台版本号相同，每次一起发布，各自更新各自的：Windows 版只读 `version.json`，Mac 版只读 `mac/version.json`。
+
+```bash
+python release.py 1.2.0 "更新说明"
+git commit -m "发布 1.2.0"
+git tag v1.2.0
+git push origin main v1.2.0
+```
+
+推送标签后，GitHub Actions 打包 Windows 安装程序、免安装版和两种芯片的 Mac 版，全部成功才放到同一个发布页。
+
+</details>
+
 ## 常见问题
 
 - **某首歌对不上**：右键歌词 →「校准这首歌」，只影响这一首，并会记住。所有歌都偏时，在 设置 →「歌词」里调整整体偏移。
@@ -176,6 +217,7 @@ pip install -r requirements.txt
 | `launcher.py` | exe 启动器 |
 | `release.py`、`build.py`、`installer.nsi` | 发布和打包（维护者使用） |
 | `settings.py` | 设置窗口 |
+| `mac/` | Mac 版：系统适配、启动器、发布和打包 |
 | `icons.py` | 图标绘制，直接运行可重新生成 `icon.ico` |
 
 ## 致谢

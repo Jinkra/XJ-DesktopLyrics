@@ -8,3 +8,8 @@ __pycache__/
 .update/
 # 打包产物
 dist/
+# Mac 版内置字体，打包时下载
+mac/fonts/
+# 源码运行时的歌词缓存
+/lyrics/
+.DS_Store

@@ -1,0 +1,6 @@
+PySide6-Essentials>=6.8,<6.9
+requests
+pyobjc-framework-Cocoa
+pyobjc-framework-Quartz
+pyobjc-framework-ScreenCaptureKit
+numpy

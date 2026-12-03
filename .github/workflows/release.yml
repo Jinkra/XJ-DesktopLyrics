@@ -1,0 +1,71 @@
+# 推送 v* 标签：打包 Windows 和 Mac 版，全部成功后发布到同一个页面。
+# 推送到 mac 分支或手动运行：只打包测试，不发布。
+name: release
+on:
+  push:
+    tags: ["v*"]
+    branches: [mac]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  PYTHONUTF8: "1"
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install requests && python mac/test_mac.py
+      - name: 核对标签和两份清单的版本号
+        if: github.ref_type == 'tag'
+        run: |
+          python - <<'PY'
+          import json, os
+          a, b = (json.load(open(p, encoding="utf-8"))["version"] for p in ("version.json", "mac/version.json"))
+          assert a == b, f"Windows {a} 与 Mac {b} 版本号不一致"
+          assert os.environ["GITHUB_REF_NAME"] == "v" + a, "标签与版本号不一致"
+          PY
+  windows:
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: |
+          choco install nsis -y --no-progress
+          "${env:ProgramFiles(x86)}\NSIS" >> $env:GITHUB_PATH
+      - run: pip install requests
+      - run: python build.py
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: dist/, if-no-files-found: error }
+  mac:
+    needs: check
+    strategy:
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python mac/build.py ${{ github.ref_type != 'tag' && '--dev' || '' }}
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ matrix.os }}", path: dist/, if-no-files-found: error }
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - run: |
+          python3 -c 'import json; print("\n".join("- " + n for n in json.load(open("version.json", encoding="utf-8"))["notes"]))' > notes.md
+          (cd dist && sha256sum *.exe *.zip *.dmg > SHA256.txt)
+          gh release create "$GITHUB_REF_NAME" dist/*.exe dist/*.zip dist/*.dmg dist/SHA256.txt --title "${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag
+        env: { GH_TOKEN: "${{ github.token }}" }
