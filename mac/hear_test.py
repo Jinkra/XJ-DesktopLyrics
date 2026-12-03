@@ -82,6 +82,9 @@ for name, start, report in (("只报整秒，实际多 0.9 秒", 10.9, 10), ("�
         time.sleep(0.5)
         if first is None and p.steady and time.time() - begin > 4: first = p.raw() - truth()
         if p.aligned: break
+    if first is None:  # 分清是系统没有给，还是软件没有读到
+        q = subprocess.Popen(["/usr/bin/osascript", "-l", "JavaScript", M.Player.SCRIPT], stdout=subprocess.PIPE, stderr=subprocess.PIPE); time.sleep(3); q.kill(); o, e = q.communicate()
+        say("重新读取：", o.decode()[-400:], e.decode()[-300:], "| 播放器进程", subprocess.run(["pgrep", "-lx", "QQMusic"], capture_output=True, text=True).stdout, "| 进度", open(pos).read()[-40:] if os.path.exists(pos) else "无")
     if not (p.source == "qq" and first is not None): say("失败", name, "没有读到播放进度", p.source, p.title, a.text); bad += 1; stop(); continue
     time.sleep(1); err = p.raw() - truth(); ok = p.aligned and abs(err) < 0.12; bad += not ok
     say("通过" if ok else "失败", "|", name, f"| 校准前 {first:+.2f} 秒，校准后 {err:+.2f} 秒，用时 {time.time() - begin:.0f} 秒 | {a.text}"); stop()

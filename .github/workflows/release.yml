@@ -44,6 +44,7 @@ jobs:
   mac:
     needs: check
     strategy:
+      fail-fast: false
       matrix:
         os: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
@@ -61,6 +62,13 @@ jobs:
           hdiutil attach dist/*.dmg -nobrowse -mountpoint /tmp/xj
           cp -R /tmp/xj/小金桌面歌词.app /tmp/
           py=$(ls ~/Library/Caches/XJ-build/venv-*/bin/python); code=0
+          lib=/tmp/小金桌面歌词.app/Contents/Frameworks/libswiftCoreMedia.dylib
+          if [ -f "$lib" ]; then  # 测试用的是没打包的组件，补上与安装包相同的转接库
+            cp "$lib" /tmp/cm.dylib
+            for f in ~/Library/Caches/XJ-build/venv-*/lib/python3.12/site-packages/CoreMedia/*.so; do
+              install_name_tool -change @rpath/libswiftCoreMedia.dylib /tmp/cm.dylib "$f"; codesign -f -s - "$f"
+            done
+          fi
           $py mac/smoke.py result /tmp/小金桌面歌词.app || code=1
           $py mac/hear_test.py result /tmp/小金桌面歌词.app || code=1
           exit $code
