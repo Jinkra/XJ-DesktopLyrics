@@ -76,6 +76,23 @@ if M:
         return "；".join(f"{t['name']}={t['font']}" for t in M.lyric.THEMES.values())
     check("字体", fonts)
 
+    def shapes():
+        """歌词用的是字形轮廓，不是普通文字绘制：确认每个主题真的用了自己的字体。"""
+        from PySide6.QtGui import QFont, QPainterPath, QRawFont; from PySide6.QtCore import QPointF; G = M.glyphs; lost = []
+        for n in ("PingFang SC", "PingFang TC", "Hiragino Sans GB", "Heiti SC", "STHeiti", "Songti SC", "Kaiti SC", "Yuanti SC"):
+            f = G.make_font(n, QFont.Bold); p = QPainterPath(); p.addText(QPointF(0, 0), f, "句"); r = G.Face.get(n).raw; g = r.glyphIndexesForString("句")
+            say("  字体", n, QFontDatabase.hasFamily(n), "| 实际", QFontInfo(f).family(), r.familyName(), r.styleName(), "| 支持", r.supportsCharacter(ord("句")), list(g),
+                "| 轮廓点", [r.pathForGlyph(x).elementCount() for x in g], p.elementCount(), "| 采用", G.Face.get(n).has("句"))
+        for t in M.lyric.THEMES.values():
+            for wt in (QFont.Normal, QFont.DemiBold, QFont.Bold):
+                got = {c: G.Kit.get(t["font"], wt).pick(c).font.family() for c in "下句歌词风我"}
+                if set(got.values()) != {t["font"]}: lost.append((t["name"], t["font"], int(wt), got))
+        pix = next((t["font"] for t in M.lyric.THEMES.values() if "Pixel" in t["font"]), None)
+        def outline(n): p = QPainterPath(); p.addText(QPointF(0, 0), G.make_font(n, QFont.Bold), "句歌"); return p.elementCount(), round(p.boundingRect().width(), 1)
+        same = sorted({t["name"] for t in M.lyric.THEMES.values() if pix and t["font"] != pix and outline(t["font"]) == outline(pix)})
+        assert not lost and not same, f"换了字体 {lost[:6]}；画成像素字 {same}"
+    check("歌词字形", shapes)
+
     def window():
         cfg = dict(M.lyric.DEFAULT_CFG, over={}, song_offsets={}); M.lyric.save_cfg = lambda c: None
         M.lyric.fetch_lyrics = lambda *a: [dict(t=0, end=12, text="这是一句测试歌词 Summer Night", words=[], trans="这里是翻译"),
